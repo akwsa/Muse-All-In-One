@@ -87,34 +87,12 @@ pub struct Account {
     pub weekly_used_pct: Option<u8>,
     #[serde(default)]
     pub additional_millions: Option<u64>,
-}
-
-/// Metadata for an optional alternative-route profile (VLESS/VMess
-/// link or SSH tunnel). The secret half (link text, password, private
-/// key) lives in the encrypted vault under the same id; this struct
-/// is safe to show in the UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AltProfileMeta {
-    pub id: String,
-    pub name: String,
-    /// "vless" | "vmess" | "ssh"
-    pub kind: String,
-    pub host: String,
-    pub port: u16,
-    /// Non-secret one-liner, e.g. "VLESS · WebSocket + TLS" or
-    /// "SSH · user@vps.example.com".
-    pub summary: String,
-    /// Hash of the stored secret, for duplicate detection.
+    /// When those numbers were last read, Unix seconds.
     #[serde(default)]
-    pub config_hash: Option<String>,
-    /// SSH only: login username (not a secret).
+    pub usage_seen_at: Option<u64>,
+    /// Account colour, 0-9 (see `State::fill_account_colors`).
     #[serde(default)]
-    pub username: Option<String>,
-    /// SSH only: trusted host-key fingerprint (TOFU). None until the
-    /// first successful connection records it.
-    #[serde(default)]
-    pub host_key_fingerprint: Option<String>,
+    pub color_index: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +114,9 @@ pub struct VpnProfileMeta {
 pub struct State {
     pub accounts: Vec<Account>,
     pub active_account_id: Option<String>,
+    /// How many accounts may run at once (see awake.rs).
+    #[serde(default = "crate::awake::default_limit")]
+    pub max_awake_accounts: u32,
     pub profiles: Vec<VpnProfileMeta>,
     pub selected_profile_id: Option<String>,
     pub route: RoutePref,
@@ -163,10 +144,6 @@ pub struct State {
     /// default off so closing the window behaves as expected).
     #[serde(default)]
     pub close_to_tray: bool,
-    /// Global hotkey that toggles the VPN: "ctrl+alt+v" |
-    /// "ctrl+shift+v" | "alt+v" | "off".
-    #[serde(default = "default_hotkey")]
-    pub hotkey: String,
     /// Optional app lock (off by default). Only the Argon2id PHC
     /// hash is stored, never the password.
     #[serde(default)]
@@ -205,8 +182,6 @@ pub struct State {
     /// Optional alternative-route profiles (VLESS/VMess/SSH). The
     /// default route stays WireGuard; these only exist when the user
     /// adds them under "Other route options".
-    #[serde(default)]
-    pub alt_profiles: Vec<AltProfileMeta>,
     /// Update version the user chose to skip ("Skip this version").
     /// A newer release than this is offered again; a manual check
     /// always shows the result.
@@ -278,7 +253,81 @@ pub const ACTIVITY_KINDS: &[&str] = &[
     "download-done",
 ];
 
+/// How many account colours the UI has.
+const ACCOUNT_COLORS: u8 = 10;
+
 impl State {
+    /// The suggested name for a new account: "Account 4" when three
+    /// exist, or the next number whose name is still free.
+    pub fn next_account_name(&self) -> String {
+        (self.accounts.len() + 1..)
+            .map(|n| format!("Account {n}"))
+            .find(|name| {
+                !self
+                    .accounts
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(name))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Add an account with its own browser profile. The caller saves.
+    pub fn push_new_account(&mut self, name: String, last_active_at: Option<u64>) -> Account {
+        let account = Account {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            profile_id: uuid::Uuid::new_v4().to_string(),
+            last_url: None,
+            email: None,
+            email_autofill: true,
+            last_active_at,
+            sleeping: false,
+            pinned: false,
+            auto_approve: crate::autoapprove::AutoApproveConfig::default(),
+            folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
+            usage_seen_at: None,
+            color_index: None,
+        };
+        self.accounts.push(account);
+        self.fill_account_colors();
+        self.accounts[self.accounts.len() - 1].clone()
+    }
+
+    /// The app always has at least one account. True when it had to
+    /// add one.
+    pub fn ensure_account(&mut self) -> bool {
+        if !self.accounts.is_empty() {
+            return false;
+        }
+        let account = self.push_new_account(self.next_account_name(), None);
+        self.active_account_id = Some(account.id);
+        true
+    }
+
+    /// Give every account without a (valid) colour the least used
+    /// one, lowest number first. Stored with the account, so deleting
+    /// one account never recolours the others.
+    pub fn fill_account_colors(&mut self) {
+        let mut used = [0usize; ACCOUNT_COLORS as usize];
+        for account in &mut self.accounts {
+            account.color_index = account.color_index.filter(|c| *c < ACCOUNT_COLORS);
+            if let Some(color) = account.color_index {
+                used[color as usize] += 1;
+            }
+        }
+        for account in &mut self.accounts {
+            if account.color_index.is_none() {
+                let color = (0..ACCOUNT_COLORS)
+                    .min_by_key(|c| used[*c as usize])
+                    .unwrap_or(0);
+                used[color as usize] += 1;
+                account.color_index = Some(color);
+            }
+        }
+    }
+
     /// Record a desired route and keep the remembered previous
     /// non-direct route current, whatever panel/command asked for
     /// the change: picking a non-direct route remembers it, going
@@ -296,13 +345,6 @@ impl State {
         self.route = pref;
     }
 
-    fn alt_kind(&self, profile_id: &str) -> Option<&str> {
-        self.alt_profiles
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .map(|profile| profile.kind.as_str())
-    }
-
     /// Drop a remembered previous route that no longer points at
     /// anything real (deleted profile, hand-edited state, backup
     /// from another machine). The live route is deliberately not
@@ -312,7 +354,6 @@ impl State {
         self.previous_non_direct_route = crate::route::sanitized_previous_route(
             self.previous_non_direct_route.as_ref(),
             !self.profiles.is_empty(),
-            |id| self.alt_kind(id),
         );
     }
 
@@ -323,7 +364,6 @@ impl State {
         crate::route::restorable_previous_route(
             self.previous_non_direct_route.as_ref(),
             !self.profiles.is_empty(),
-            |id| self.alt_kind(id),
         )
     }
 
@@ -336,7 +376,6 @@ impl State {
         crate::route::sanitized_previous_route(
             self.previous_non_direct_route.as_ref(),
             !self.profiles.is_empty(),
-            |id| self.alt_kind(id),
         )
         .is_some()
     }
@@ -347,19 +386,6 @@ impl State {
     /// from the switch, as long as the copy says so).
     pub fn no_vpn_off_falls_back_to_vpn(&self) -> bool {
         !self.has_restorable_previous_route() && self.restorable_previous_route().is_some()
-    }
-
-    /// An alternative-route profile was deleted: a remembered
-    /// route pointing at it must not be restored later.
-    pub fn forget_deleted_alt_profile(&mut self, profile_id: &str) {
-        if self
-            .previous_non_direct_route
-            .as_ref()
-            .and_then(|route| route.alt_profile_id())
-            == Some(profile_id)
-        {
-            self.previous_non_direct_route = None;
-        }
     }
 
     /// The last VPN profile was deleted: a remembered VPN route
@@ -374,7 +400,7 @@ impl State {
 
     pub fn set_account_pinned(&mut self, account_id: &str, pinned: bool) -> Result<(), String> {
         let Some(account) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         };
         account.pinned = pinned;
         Ok(())
@@ -469,10 +495,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_hotkey() -> String {
-    "ctrl+alt+v".to_string()
-}
-
 fn default_zoom() -> f64 {
     1.0
 }
@@ -482,6 +504,7 @@ impl Default for State {
         State {
             accounts: Vec::new(),
             active_account_id: None,
+            max_awake_accounts: crate::awake::default_limit(),
             profiles: Vec::new(),
             selected_profile_id: None,
             route: RoutePref::Direct,
@@ -489,9 +512,8 @@ impl Default for State {
             theme: "auto".to_string(),
             isolation: IsolationSettings::default(),
             zoom: 1.0,
-            check_updates: true,
+            check_updates: false,
             close_to_tray: false,
-            hotkey: default_hotkey(),
             lock_enabled: false,
             lock_hash: None,
             auto_lock_minutes: 0,
@@ -500,7 +522,6 @@ impl Default for State {
             tour_done: false,
             whats_new_seen_version: None,
             onboarded: None,
-            alt_profiles: Vec::new(),
             skipped_update_version: None,
             download_dir: None,
             notifications_enabled: true,
@@ -564,7 +585,7 @@ pub enum VaultEntryStatus {
 }
 
 pub const MANUAL_PASSWORD_KEY: &str = "__manual_proxy_password";
-const KEYRING_SERVICE: &str = "muse-deck";
+const KEYRING_SERVICE: &str = "muse-all-in-one";
 const KEYRING_USER: &str = "vault-key";
 
 pub struct Store {
@@ -583,7 +604,7 @@ pub struct Store {
     pub warnings: Vec<String>,
 }
 
-fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
+pub fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
     // Unique tmp name + create_new: the old fixed "<name>.tmp" was
     // a predictable path a pre-planted symlink could redirect
@@ -772,7 +793,7 @@ fn seal(key: &[u8; 32], plaintext: &str) -> Result<String, String> {
     rand::fill(&mut nonce);
     let ciphertext = cipher
         .encrypt(aes_gcm::Nonce::from_slice(&nonce), plaintext.as_bytes())
-        .map_err(|_| "Encryption failed.".to_string())?;
+        .map_err(|_| "Enkripsi gagal.".to_string())?;
     let mut blob = nonce.to_vec();
     blob.extend_from_slice(&ciphertext);
     Ok(base64::engine::general_purpose::STANDARD.encode(blob))
@@ -782,19 +803,22 @@ fn unseal_bytes(key: &[u8; 32], encoded: &str) -> Result<Vec<u8>, String> {
     use aes_gcm::aead::{Aead, KeyInit};
     let blob = base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|_| "Stored profile is corrupt.".to_string())?;
+        .map_err(|_| "Profil VPN yang tersimpan rusak.".to_string())?;
     if blob.len() <= 12 {
-        return Err("Stored profile is corrupt.".to_string());
+        return Err("Profil VPN yang tersimpan rusak.".to_string());
     }
     let cipher = aes_gcm::Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
     cipher
         .decrypt(aes_gcm::Nonce::from_slice(&blob[..12]), &blob[12..])
-        .map_err(|_| "Could not decrypt the stored profile (keychain key changed?).".to_string())
+        .map_err(|_| {
+            "Profil VPN yang tersimpan tidak bisa dibuka (kunci di keychain mungkin berubah)."
+                .to_string()
+        })
 }
 
 fn unseal(key: &[u8; 32], encoded: &str) -> Result<String, String> {
     String::from_utf8(unseal_bytes(key, encoded)?)
-        .map_err(|_| "Stored profile is corrupt.".to_string())
+        .map_err(|_| "Profil VPN yang tersimpan rusak.".to_string())
 }
 
 impl Store {
@@ -816,7 +840,7 @@ impl Store {
         let vault_key = load_vault_key_from(key_store);
         if vault_key.is_none() {
             warnings.push(
-                "OS keychain is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private."
+                "Penyimpan kunci sistem (keychain) tidak tersedia, jadi profil VPN disimpan tanpa enkripsi di folder data aplikasi. Hanya pengguna komputer ini yang bisa membacanya. Jaga folder itu."
                     .to_string(),
             );
         }
@@ -877,7 +901,7 @@ impl Store {
         if let Some(sealed) = stored.strip_prefix(ENC_PREFIX) {
             let Some(k) = &self.vault_key else {
                 return Err(
-                    "This profile is encrypted but the OS keychain is unavailable right now."
+                    "Profil VPN ini terenkripsi, tetapi penyimpan kunci sistem (keychain) sedang tidak tersedia."
                         .to_string(),
                 );
             };
@@ -888,7 +912,7 @@ impl Store {
             // Legacy entry (v0.1.4 and earlier): file-level flag rules.
             let Some(k) = &self.vault_key else {
                 return Err(
-                    "This profile is encrypted but the OS keychain is unavailable right now."
+                    "Profil VPN ini terenkripsi, tetapi penyimpan kunci sistem (keychain) sedang tidak tersedia."
                         .to_string(),
                 );
             };
@@ -1484,6 +1508,8 @@ mod tests {
             folder_id: None,
             weekly_used_pct: None,
             additional_millions: None,
+            usage_seen_at: None,
+            color_index: None,
         });
         state.route = RoutePref::Vpn;
         let text = serde_json::to_string(&state).unwrap();
@@ -1517,43 +1543,10 @@ mod tests {
         state.apply_route_preference(RoutePref::Direct);
         assert_eq!(state.restorable_previous_route(), Some(manual.clone()));
 
-        // Route changed elsewhere (route panel picks Xray, then
-        // Direct): the memory follows the newest non-direct route.
-        state.alt_profiles.push(AltProfileMeta {
-            id: "x1".into(),
-            name: "x".into(),
-            kind: "vless".into(),
-            host: "example.com".into(),
-            port: 443,
-            summary: String::new(),
-            config_hash: None,
-            username: None,
-            host_key_fingerprint: None,
-        });
-        let xray = RoutePref::Xray {
-            profile_id: "x1".to_string(),
-        };
-        state.apply_route_preference(xray.clone());
-        state.apply_route_preference(RoutePref::Direct);
-        assert_eq!(state.restorable_previous_route(), Some(xray));
-
         // Restart persistence: the memory survives serialization.
         let back: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert!(back.route.is_direct());
-        assert_eq!(
-            back.restorable_previous_route(),
-            Some(RoutePref::Xray {
-                profile_id: "x1".to_string()
-            })
-        );
-
-        // Deleting the remembered alt profile forgets it; with no
-        // VPN profile either, nothing is restorable.
-        let mut state = back;
-        state.alt_profiles.clear();
-        state.forget_deleted_alt_profile("x1");
-        assert_eq!(state.previous_non_direct_route, None);
-        assert_eq!(state.restorable_previous_route(), None);
+        assert_eq!(back.restorable_previous_route(), Some(manual));
 
         // Old state files have no memory field: Direct + an
         // existing VPN profile restores the VPN.
@@ -1572,9 +1565,7 @@ mod tests {
         assert_eq!(old.restorable_previous_route(), None);
         // A dangling remembered route in a loaded file sanitizes
         // away instead of being restored.
-        old.previous_non_direct_route = Some(RoutePref::Ssh {
-            profile_id: "gone".to_string(),
-        });
+        old.previous_non_direct_route = Some(RoutePref::Vpn);
         old.sanitize_previous_route();
         assert_eq!(old.previous_non_direct_route, None);
     }
@@ -1594,7 +1585,47 @@ mod tests {
             folder_id: None,
             weekly_used_pct: None,
             additional_millions: None,
+            usage_seen_at: None,
+            color_index: None,
         }
+    }
+
+    #[test]
+    fn new_accounts_get_the_next_free_number() {
+        let named = |names: &[&str]| {
+            let mut state = State::default();
+            for name in names {
+                let mut account = account(name);
+                account.name = name.to_string();
+                state.accounts.push(account);
+            }
+            state.next_account_name()
+        };
+        assert_eq!(named(&[]), "Account 1");
+        assert_eq!(named(&["Account 1", "Akun 2", "aa"]), "Account 4");
+        // One was deleted: a name in use is never suggested twice.
+        assert_eq!(named(&["Account 1", "account 3"]), "Account 4");
+    }
+
+    #[test]
+    fn account_colors_are_stable_and_repeat_after_ten() {
+        let mut state = State::default();
+        for i in 0..11 {
+            state.accounts.push(account(&format!("a{i}")));
+        }
+        state.fill_account_colors();
+        let colors =
+            |s: &State| -> Vec<u8> { s.accounts.iter().map(|a| a.color_index.unwrap()).collect() };
+        assert_eq!(colors(&state), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0]);
+        // Deleting one keeps the rest; a new account takes the gap.
+        state.accounts.remove(3);
+        state.accounts.push(account("new"));
+        state.fill_account_colors();
+        assert_eq!(colors(&state), [0, 1, 2, 4, 5, 6, 7, 8, 9, 0, 3]);
+        // A colour the UI does not have is replaced.
+        state.accounts[1].color_index = Some(200);
+        state.fill_account_colors();
+        assert_eq!(state.accounts[1].color_index, Some(1));
     }
 
     #[test]

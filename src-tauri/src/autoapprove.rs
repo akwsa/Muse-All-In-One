@@ -3,26 +3,22 @@
 //! Off by default for every account. When the user turns it on for
 //! one account (after an explicit warning), an approval card — a
 //! visible Allow + Deny button pair inside one card container — is
-//! clicked only when the site named on the card, the action
-//! category derived from the card text, or the current chat is on
-//! that account's trust list. Unknown cards are never clicked;
-//! they surface in the decision inbox with one-tap trust buttons.
-//! Checkout / purchase / payment / order / price cards are never
-//! auto-clicked, even when trusted (see `is_checkout_text`).
+//! clicked, except when there is a `Reason` to ask: money, sensitive
+//! actions (deleting, passwords, codes, terms), joining a network,
+//! and cards that cannot be read with confidence. Those surface in
+//! the decision inbox.
 //!
-//! Trust decisions live here in Rust, never in the page: the init
-//! script only detects cards and reports them over the same
+//! A sensitive or network card the user allowed there once is
+//! remembered for that account, and the same request is clicked from
+//! then on. Money and unreadable cards are never clicked.
+//!
+//! Every rule lives here in Rust, on the full card text. The page
+//! script only finds cards and reports their text over the same
 //! intercepted-navigation signal channel as the radar
-//! (`/__muse-deck-approve/…`, muse.ai hosts only, account bound
-//! by the webview closure, zero IPC for account pages). The only
-//! config pushed into the page is the on/off flag, so the script
-//! stays silent while the feature is off; a page that forges the
-//! flag or a card report gains nothing, because Rust re-checks
-//! enabled/locked/route/sleeping, re-derives the category and the
-//! checkout verdict from the reported card text, and the click
-//! script it evals back re-finds the exact card by fingerprint,
-//! re-verifies the visible pair, the reported text, and the
-//! checkout guard before clicking Allow exactly once.
+//! (`/__muse-deck-approve/…`, muse.ai hosts only, account bound by
+//! the webview closure, zero IPC for account pages). The click
+//! script it evals back clicks only a card whose whole text is
+//! still exactly the text that was judged.
 //!
 //! Detection is heuristic — muse.ai exposes no approval API and
 //! its real card DOM is not yet verified against this script. A
@@ -36,20 +32,24 @@ use tauri::Url;
 /// `on_navigation` and never actually loaded.
 pub const SIGNAL_PREFIX: &str = "/__muse-deck-approve/";
 
-/// Trust-list caps per account and kind. Generous for real use,
-/// small enough that a hand-edited state file cannot bloat the UI.
-pub const TRUST_CAP: usize = 100;
+/// Remembered cards per account (oldest dropped).
+pub const ALLOWED_CAP: usize = 100;
 /// Click-log cap across all accounts (oldest dropped).
 pub const LOG_CAP: usize = 200;
 /// Pending unknown cards kept per account.
 pub const PENDING_CAP: usize = 20;
 /// Card summary length kept for the inbox and the log.
 pub const SUMMARY_CAP: usize = 240;
+/// Longest card text that is judged. The page script reports a
+/// longer card as unreadable, so nothing is ever clicked on the
+/// strength of a partly seen card.
+pub const TEXT_CAP: usize = 2000;
+/// Signal size bound: `TEXT_CAP` characters, percent-encoded.
+const QUERY_CAP: usize = 26_000;
 
 /// The fixed action categories a card can be classified into,
-/// derived from card text by `category_for`. Anything that does
-/// not match a category is unknown and therefore untrusted unless
-/// its site or chat is trusted. Order in `CATEGORY_RULES` is the
+/// derived from card text by `categories_for`. Only a label for the
+/// user; it decides nothing. Order in `CATEGORY_RULES` is the
 /// priority when several keywords appear: higher-risk
 /// categories (send/post/upload/connector/device) outrank
 /// download/open-site, so a mixed card never reads low-risk.
@@ -64,27 +64,18 @@ pub const CATEGORIES: &[&str] = &[
     "device",
 ];
 
-/// Keyword rules per category (English + Indonesian), matched on
-/// word boundaries against the lowercased card text. Keep in sync
-/// with `AutoApprove.kt` (Android) — a contract test compares the
-/// keyword lists across Rust, Kotlin, and the page script.
+/// Keyword rules per category (English + Indonesian), matched with
+/// `has_term` against the judged card text.
 const CATEGORY_RULES: &[(&str, &[&str])] = &[
     (
         "send-email",
-        &["email", "e-mail", "surel", "gmail", "outlook"],
+        &["email", "e-mail", "mail", "surel", "gmail", "outlook"],
     ),
     (
         "send-message",
         &[
-            "send a message",
-            "send message",
-            "kirim pesan",
-            "mengirim pesan",
-            "whatsapp",
-            "telegram",
-            "sms",
-            "direct message",
-            "pesan langsung",
+            "message", "dm", "pesan", "whatsapp", "telegram", "sms", "slack", "discord", "reply",
+            "replies", "balas", "membalas",
         ],
     ),
     (
@@ -92,10 +83,13 @@ const CATEGORY_RULES: &[(&str, &[&str])] = &[
         &[
             "post",
             "publish",
-            "posting",
-            "publikasikan",
-            "unggah postingan",
+            "publikasi",
+            "tweet",
+            "comment",
+            "komentar",
+            "postingan",
             "memposting",
+            "mempublikasikan",
         ],
     ),
     (
@@ -105,8 +99,10 @@ const CATEGORY_RULES: &[(&str, &[&str])] = &[
             "unggah",
             "mengunggah",
             "attach",
+            "attachment",
             "lampirkan",
             "lampiran",
+            "melampirkan",
         ],
     ),
     (
@@ -122,7 +118,7 @@ const CATEGORY_RULES: &[(&str, &[&str])] = &[
     ),
     (
         "device",
-        &["device", "perangkat", "phone", "ponsel", "telepon genggam"],
+        &["device", "perangkat", "phone", "ponsel", "telepon"],
     ),
     (
         "download",
@@ -144,62 +140,268 @@ const CATEGORY_RULES: &[(&str, &[&str])] = &[
             "buka",
             "membuka",
             "kunjungi",
-            "website",
-            "situs",
-            "web page",
-            "halaman web",
+            "mengunjungi",
         ],
     ),
 ];
 
-/// Words that make a card a money card. A card containing any of
-/// these (English or Indonesian) is never auto-clicked, trusted
-/// or not. Keep in sync with `AutoApprove.kt` and the page
-/// script's copy (defense in depth at click time).
-pub const CHECKOUT_KEYWORDS: &[&str] = &[
+/// Categories that say nothing next to a riskier one.
+const LOW_RISK: &[&str] = &["open-site", "download"];
+
+/// Words that make a card a money card. Too many matches only
+/// cost the user a click; a missed one could cost money.
+const MONEY_WORDS: &[&str] = &[
     // English
     "checkout",
+    "check out",
+    "check-out",
     "buy",
-    "buying",
     "purchase",
     "purchasing",
     "pay",
-    "paying",
     "payment",
     "paid",
+    "payout",
     "order",
-    "ordering",
     "price",
     "pricing",
+    "priced",
     "cart",
+    "basket",
+    "bill",
     "billing",
+    "billed",
     "invoice",
+    "invoicing",
     "refund",
     "subscribe",
+    "subscribing",
     "subscription",
+    "free trial",
     "credit card",
     "debit card",
-    "bank transfer",
+    "gift card",
+    "voucher",
+    "bank",
+    "transfer",
+    "transferring",
     "total due",
     "amount due",
+    "donate",
+    "donating",
+    "donation",
+    "top up",
+    "top-up",
+    "topup",
+    "booking",
+    "booked",
+    "book now",
+    "book a",
+    "book the",
+    "reserve",
+    "reserving",
+    "reservation",
+    "rent",
+    "rental",
+    "wallet",
+    "fee",
+    "cost",
+    "charge",
+    "charging",
+    "deposit",
+    "withdraw",
+    "withdrawal",
+    "sell",
+    "selling",
+    "bid",
+    "auction",
+    "invest",
+    "investment",
+    "loan",
+    "crypto",
+    "bitcoin",
+    "ethereum",
+    "usdt",
+    "money",
+    "cash",
+    "upgrade",
+    "upgrading",
+    "premium",
     // Indonesian
     "beli",
     "membeli",
     "pembelian",
+    "dibeli",
     "bayar",
     "membayar",
     "pembayaran",
+    "dibayar",
     "harga",
+    "seharga",
     "keranjang",
     "tagihan",
+    "menagih",
     "langganan",
+    "berlangganan",
     "pesan sekarang",
+    "pesanan",
+    "memesan",
+    "pemesanan",
+    "dipesan",
+    "pesan tiket",
     "kasir",
     "transaksi",
-    "transfer uang",
-    "transfer dana",
+    "bertransaksi",
     "kartu kredit",
     "kartu debit",
+    "biaya",
+    "donasi",
+    "berdonasi",
+    "isi saldo",
+    "saldo",
+    "isi ulang",
+    "sewa",
+    "menyewa",
+    "penyewaan",
+    "dompet",
+    "tarik tunai",
+    "setor",
+    "jual",
+    "menjual",
+    "penjualan",
+    "lelang",
+    "pinjam",
+    "pinjaman",
+    "investasi",
+    "berinvestasi",
+    "uang",
+    "rekening",
+    "uji coba gratis",
+    // Services
+    "paypal",
+    "stripe",
+    "gopay",
+    "ovo",
+    "dana",
+    "qris",
+    "shopeepay",
+    "venmo",
+    "apple pay",
+    "google pay",
+];
+
+/// Words for actions that are hard to undo or give away access.
+const SENSITIVE_WORDS: &[&str] = &[
+    // English
+    "delete",
+    "deleting",
+    "deletion",
+    "erase",
+    "erasing",
+    "remove",
+    "removing",
+    "removal",
+    "destroy",
+    "format",
+    "formatting",
+    "uninstall",
+    "revoke",
+    "revoking",
+    "wipe",
+    "wiping",
+    "overwrite",
+    "overwriting",
+    "drop table",
+    "terminate",
+    "terminating",
+    "deactivate",
+    "deactivating",
+    "password",
+    "passcode",
+    "passkey",
+    "credential",
+    "secret",
+    "api key",
+    "access token",
+    "private key",
+    "recovery code",
+    "backup code",
+    "verification code",
+    "security code",
+    "one-time code",
+    "one time code",
+    "otp",
+    "2fa",
+    "two-factor",
+    "pin",
+    "terms",
+    "agreement",
+    "contract",
+    "sign the",
+    "signature",
+    "consent",
+    "identity",
+    "passport",
+    "social security",
+    "full access",
+    "admin",
+    "administrator",
+    "sudo",
+    "root",
+    // Indonesian
+    "hapus",
+    "menghapus",
+    "penghapusan",
+    "dihapus",
+    "hilangkan",
+    "menghilangkan",
+    "musnahkan",
+    "timpa",
+    "menimpa",
+    "copot",
+    "mencopot",
+    "cabut akses",
+    "mencabut",
+    "nonaktifkan",
+    "menonaktifkan",
+    "sandi",
+    "kredensial",
+    "rahasia",
+    "kode verifikasi",
+    "kode keamanan",
+    "kode pemulihan",
+    "kode otp",
+    "syarat",
+    "ketentuan",
+    "perjanjian",
+    "kontrak",
+    "persetujuan data",
+    "tanda tangan",
+    "menandatangani",
+    "identitas",
+    "ktp",
+    "paspor",
+    "akses penuh",
+];
+
+/// Words for letting Muse into a network or another machine.
+const NETWORK_WORDS: &[&str] = &[
+    "network",
+    "tailscale",
+    "tailnet",
+    "zerotier",
+    "wireguard",
+    "vpn",
+    "ngrok",
+    "tunnel",
+    "ssh",
+    "remote desktop",
+    "remote access",
+    "remote control",
+    "jaringan",
+    "terowongan",
+    "akses jarak jauh",
+    "kendali jarak jauh",
 ];
 
 /// Per-account auto-approve settings, stored on the account.
@@ -209,67 +411,56 @@ pub const CHECKOUT_KEYWORDS: &[&str] = &[
 #[serde(rename_all = "camelCase", default)]
 pub struct AutoApproveConfig {
     pub enabled: bool,
-    /// Smart mode (opt-in, default off): low-risk cards (open a
-    /// site, download) auto-approve without a trust entry, so the
-    /// user need not babysit. Destructive and money cards always
-    /// gate; external sends/posts/uploads still need trust. DWYOR.
-    pub smart: bool,
     /// The first-enable warning was shown and accepted. Enabling
     /// without it is refused by the command layer.
     pub warned: bool,
-    pub trusted_sites: Vec<String>,
-    pub trusted_categories: Vec<String>,
-    pub trusted_chats: Vec<String>,
+    /// Cards that normally ask, allowed by the user before.
+    pub allowed: Vec<AllowedCard>,
+}
+
+/// One remembered card. Holds a hash and the question only: the full
+/// text of a sensitive card does not belong on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowedCard {
+    pub id: String,
+    pub label: String,
+    pub ts: u64,
 }
 
 impl AutoApproveConfig {
     /// Repair a loaded/imported config: valid entries only,
     /// deduplicated, capped. `force_off` is for backup import —
-    /// a crafted backup must not switch clicking on; the trust
-    /// lists survive (inert until the user enables + warns).
+    /// a crafted backup must not switch clicking on or bring its own
+    /// remembered cards.
     pub fn sanitized(mut self, force_off: bool) -> Self {
         if force_off {
-            self.enabled = false;
-            self.smart = false;
-            self.warned = false;
+            return Self::default();
         }
-        self.trusted_sites = sanitize_list(self.trusted_sites, sanitize_site);
-        self.trusted_categories = sanitize_list(self.trusted_categories, |raw| {
-            let value = raw.trim().to_ascii_lowercase();
-            CATEGORIES.contains(&value.as_str()).then_some(value)
-        });
-        self.trusted_chats = sanitize_list(self.trusted_chats, sanitize_chat);
+        for card in std::mem::take(&mut self.allowed) {
+            if card.id.len() == 64 && card.id.chars().all(|c| c.is_ascii_hexdigit()) {
+                self.remember(AllowedCard {
+                    label: summary_of(&card.label),
+                    ..card
+                });
+            }
+        }
         self
     }
 
-    pub fn trust_list_mut(&mut self, kind: &str) -> Option<&mut Vec<String>> {
-        match kind {
-            "site" => Some(&mut self.trusted_sites),
-            "category" => Some(&mut self.trusted_categories),
-            "chat" => Some(&mut self.trusted_chats),
-            _ => None,
+    pub fn remember(&mut self, card: AllowedCard) {
+        if self.allowed.iter().any(|a| a.id == card.id) {
+            return;
+        }
+        self.allowed.push(card);
+        if self.allowed.len() > ALLOWED_CAP {
+            self.allowed.remove(0);
         }
     }
 }
 
-fn sanitize_list(raw: Vec<String>, clean: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for entry in raw {
-        if let Some(value) = clean(&entry) {
-            if !out.contains(&value) {
-                out.push(value);
-            }
-        }
-        if out.len() >= TRUST_CAP {
-            break;
-        }
-    }
-    out
-}
-
-/// A trustable site: a bare lowercase host name with a dotted
-/// suffix, no scheme/port/path, never muse.ai itself (trusting
-/// Muse's own host would trust every card that mentions it).
+/// A site a card names: a bare lowercase host name with a dotted
+/// suffix, no scheme/port/path, never muse.ai itself.
 pub fn sanitize_site(raw: &str) -> Option<String> {
     let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || host.len() > 253 || !host.contains('.') {
@@ -320,304 +511,394 @@ pub fn sanitize_site(raw: &str) -> Option<String> {
     Some(host)
 }
 
-/// A trustable chat: the muse.ai path of one chat (e.g.
-/// `/chat/abc123`). The bare home path is refused — trusting it
-/// would trust every card shown on the home page.
+/// Exactly the muse.ai path of one chat, `/thread/<id>`. Any other
+/// page (home, settings, a list) is refused.
 pub fn sanitize_chat(raw: &str) -> Option<String> {
     let path = raw.trim();
-    if path.len() < 2 || path.len() > 200 || !path.starts_with('/') {
-        return None;
-    }
-    if path
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '?' || c == '#')
-    {
-        return None;
-    }
-    Some(path.to_string())
+    let id = path.strip_prefix("/thread/")?;
+    ((8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .then(|| path.to_string())
 }
 
-/// Validate one trust value for its kind. Returns the cleaned
-/// value to store, or None when it must be refused.
-pub fn sanitize_trust_value(kind: &str, raw: &str) -> Option<String> {
-    match kind {
-        "site" => sanitize_site(raw),
-        "category" => {
-            let value = raw.trim().to_ascii_lowercase();
-            CATEGORIES.contains(&value.as_str()).then_some(value)
-        }
-        "chat" => sanitize_chat(raw),
-        _ => None,
-    }
-}
-
-/// One approval card as reported by the page script. `site` is
-/// the first site the card names (may be empty); `chat` is filled
-/// in by Rust from the webview's own URL, never trusted from the
-/// page. `summary` is the card text (truncated); category and
-/// checkout verdicts are re-derived from it here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// One approval card as reported by the page script. The chat is
+/// filled in by Rust from the webview's own URL, never taken from
+/// the page.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CardReport {
     pub fingerprint: String,
+    /// The whole card text, whitespace collapsed by the page.
     #[serde(default)]
-    pub site: String,
+    pub text: String,
+    /// False when the page script could not pin the card down: the
+    /// text was too long, or the only allow button is a permanent
+    /// one ("Always allow").
     #[serde(default)]
-    pub summary: String,
+    pub clear: bool,
 }
 
 impl CardReport {
-    /// Clean a page-reported card: bounded, control-free summary;
-    /// a site that does not sanitize or does not actually appear
-    /// in the card text is dropped (a forged report cannot claim
-    /// a trusted site the card never named).
     pub fn sanitized(mut self) -> Option<Self> {
-        if self.fingerprint.is_empty()
-            || self.fingerprint.len() > 32
-            || !self
-                .fingerprint
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
+        if !valid_fingerprint(&self.fingerprint) || self.text.trim().is_empty() {
             return None;
         }
-        self.summary = self
-            .summary
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(SUMMARY_CAP)
-            .collect();
-        if self.summary.is_empty() {
-            return None;
+        if self.text.chars().count() > TEXT_CAP {
+            self.text = self.text.chars().take(TEXT_CAP).collect();
+            self.clear = false;
         }
-        self.site = sanitize_site(&self.site)
-            .filter(|site| self.summary.to_ascii_lowercase().contains(site.as_str()))
-            .unwrap_or_default();
         Some(self)
     }
+}
 
-    pub fn category(&self) -> Option<&'static str> {
-        category_for(&self.summary, !self.site.is_empty())
-    }
+fn valid_fingerprint(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 32 && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
 
-    pub fn is_checkout(&self) -> bool {
-        is_checkout_text(&self.summary)
+/// Why a card is not clicked without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reason {
+    Payment,
+    Sensitive,
+    Network,
+    Unclear,
+}
+
+/// Everything the rules derive from one card's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub sites: Vec<String>,
+    pub categories: Vec<&'static str>,
+    pub reason: Option<Reason>,
+    /// Identifies "the same request" for the cards the user may allow
+    /// from the app. None for money and unreadable cards: those are
+    /// answered on Muse's own page every time.
+    pub same: Option<String>,
+}
+
+pub fn judge(card: &CardReport) -> Verdict {
+    let text = judged_text(&card.text);
+    let has = |words: &[&str]| words.iter().any(|w| has_term(&text, w));
+    let reason = if is_money_text(&text) {
+        Some(Reason::Payment)
+    } else if !card.clear || has_foreign_letters(&text) {
+        Some(Reason::Unclear)
+    } else if has(SENSITIVE_WORDS) {
+        Some(Reason::Sensitive)
+    } else if has(NETWORK_WORDS) {
+        Some(Reason::Network)
+    } else {
+        None
+    };
+    let sites = sites_in(&text);
+    Verdict {
+        same: same_request(&text, &sites, reason),
+        categories: categories_for(&text),
+        sites,
+        reason,
     }
 }
 
-/// Derive the fixed action category from card text. A card that
-/// names a site but matches no keyword is "open-site" (the
-/// common "Allow Muse to open example.com?" shape). No match at
-/// all = unknown = untrusted by category.
-pub fn category_for(text: &str, names_site: bool) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    for (category, keywords) in CATEGORY_RULES {
-        if keywords.iter().any(|kw| contains_word(&lower, kw)) {
-            return Some(category);
+/// Muse words the explanation on a card differently every time. For a
+/// network card the question and the named sites are enough, as long
+/// as the question itself is about the network. A sensitive card has
+/// to match to the letter: what gets deleted may only be in the rest.
+fn same_request(text: &str, sites: &[String], reason: Option<Reason>) -> Option<String> {
+    use sha2::Digest;
+    let question = text.split_inclusive('?').next().unwrap_or(text);
+    let request = match reason? {
+        Reason::Network if NETWORK_WORDS.iter().any(|w| has_term(question, w)) => {
+            format!("network\n{question}\n{}", sites.join(" "))
+        }
+        Reason::Network | Reason::Sensitive => format!("exact\n{text}"),
+        Reason::Payment | Reason::Unclear => return None,
+    };
+    let digest = sha2::Sha256::digest(request.as_bytes());
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Lowercase, single-spaced, and without invisible characters or
+/// combining marks, which could split a word the rules look for.
+fn judged_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !is_invisible(*c) && !matches!(*c, '\u{300}'..='\u{36f}'))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Characters nobody sees, some of which reorder the text around
+/// them: what the user reads must be what the card says.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{feff}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}')
+}
+
+/// Letters or digits outside the Latin alphabet: another language,
+/// or look-alikes. The word lists cannot read either.
+fn has_foreign_letters(text: &str) -> bool {
+    text.chars().any(|c| {
+        c.is_alphanumeric()
+            && !c.is_ascii()
+            && !matches!(c, '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+    })
+}
+
+/// Every distinct site the text names, in order.
+fn sites_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for site in address_parts(text).filter_map(sanitize_site) {
+        if !out.contains(&site) {
+            out.push(site);
         }
     }
-    if names_site {
-        return Some("open-site");
-    }
-    None
+    out
 }
 
-/// Money-card guard: checkout/purchase/payment/order/price
-/// wording in English or Indonesian, or a currency amount.
-/// Checked before trust, so a trusted site/category/chat can
-/// never auto-click a money card.
-pub fn is_checkout_text(text: &str) -> bool {
-    // Phrases that contain a keyword without meaning money.
-    let lower = text
-        .to_ascii_lowercase()
+/// The text cut into words and host-like parts.
+fn address_parts(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .map(|part| part.trim_matches(['.', '-']))
+        .filter(|part| !part.is_empty())
+}
+
+/// The action categories a card asks for. Sending, posting,
+/// uploading and so on hide the low-risk ones.
+fn categories_for(text: &str) -> Vec<&'static str> {
+    let text = &without_chat_title(text);
+    // Addresses are not actions: "mail" in mail.example.com.
+    let words = address_parts(text)
+        .filter(|part| sites_in(part).is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let found: Vec<&'static str> = CATEGORY_RULES
+        .iter()
+        .filter(|(_, terms)| terms.iter().any(|t| has_term(&words, t)))
+        .map(|(category, _)| *category)
+        .collect();
+    let risky: Vec<&'static str> = found
+        .iter()
+        .copied()
+        .filter(|c| !LOW_RISK.contains(c))
+        .collect();
+    if !risky.is_empty() {
+        return risky;
+    }
+    // Downloading covers opening the page it comes from.
+    found.into_iter().take(1).collect()
+}
+
+/// Muse names the chat a card comes from. Its title is not an action.
+fn without_chat_title(text: &str) -> String {
+    const INTRO: &str = "this task comes from the side chat ";
+    let Some((before, rest)) = text.split_once(INTRO) else {
+        return text.to_string();
+    };
+    let quote = |c: char| matches!(c, '"' | '\u{201c}' | '\u{201d}');
+    match rest.strip_prefix(quote).and_then(|r| r.split_once(quote)) {
+        Some((_, after)) => format!("{before}{after}"),
+        None => text.to_string(),
+    }
+}
+
+fn is_money_text(text: &str) -> bool {
+    // Phrases that contain a word without meaning money.
+    let text = text
         .replace("in order to", " ")
         .replace("pay attention", " ");
-    if CHECKOUT_KEYWORDS.iter().any(|kw| contains_word(&lower, kw)) {
+    MONEY_WORDS.iter().any(|w| has_term(&text, w)) || has_currency_amount(&text)
+}
+
+/// `Rp 50.000`, `US$12`, `12 USD`, `9,99 €`, `50rb`, `2 juta`.
+fn has_currency_amount(text: &str) -> bool {
+    const SIGNS: &[char] = &['$', '€', '£', '¥', '₹', '₩', '₿'];
+    const CODES: &[&str] = &[
+        "rp", "idr", "usd", "eur", "gbp", "jpy", "sgd", "myr", "rm", "aud", "cad", "cny", "inr",
+    ];
+    const UNITS: &[&str] = &[
+        "rb", "ribu", "jt", "juta", "miliar", "rupiah", "dollar", "dolar", "euro", "pound", "yen",
+        "ringgit", "buck", "cent",
+    ];
+    if text.contains(SIGNS) {
         return true;
     }
-    has_currency_amount(&lower)
-}
-
-/// `Rp 50.000`, `$12`, `USD 9`, `50 ribu`, `2 juta`, `10 dollars`.
-fn has_currency_amount(lower: &str) -> bool {
-    let bytes = lower.as_bytes();
-    for marker in ["rp", "idr", "usd", "eur", "sgd", "$", "€", "£"] {
-        let mut from = 0;
-        while let Some(pos) = lower[from..].find(marker) {
-            let start = from + pos;
-            let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-            let rest = lower[start + marker.len()..].trim_start();
-            if before_ok && rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                return true;
+    // Split "50rb" and "rp50.000" into a number and a word.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut last_digit = None;
+    for c in text.chars() {
+        if !c.is_ascii_alphanumeric() {
+            // Keep "50.000" one number, everything else splits.
+            if !(matches!(c, '.' | ',') && last_digit == Some(true)) {
+                last_digit = None;
             }
-            from = start + marker.len();
+            continue;
         }
-    }
-    for unit in ["ribu", "juta", "dollar", "dollars", "dolar"] {
-        let mut from = 0;
-        while let Some(pos) = lower[from..].find(unit) {
-            let start = from + pos;
-            let before = lower[..start].trim_end();
-            if before.chars().last().is_some_and(|c| c.is_ascii_digit())
-                && contains_word(lower, unit)
-            {
-                return true;
-            }
-            from = start + unit.len();
+        let digit = c.is_ascii_digit();
+        if last_digit == Some(digit) {
+            tokens.last_mut().expect("started").push(c);
+        } else {
+            tokens.push(c.to_string());
         }
+        last_digit = Some(digit);
     }
-    false
+    let number = |t: &String| t.starts_with(|c: char| c.is_ascii_digit());
+    let unit = |t: &String| UNITS.contains(&t.strip_suffix('s').unwrap_or(t));
+    tokens.windows(2).any(|pair| {
+        (CODES.contains(&pair[0].as_str()) && number(&pair[1]))
+            || (number(&pair[0]) && (CODES.contains(&pair[1].as_str()) || unit(&pair[1])))
+    })
 }
 
-/// Word-boundary substring check on already-lowercased text.
-/// Boundaries are non-alphanumeric, so "buyer" does not match
-/// "buy" and "harga" does not match inside a longer word.
-fn contains_word(lower: &str, needle: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let mut from = 0;
-    while let Some(pos) = lower[from..].find(needle) {
-        let start = from + pos;
-        let end = start + needle.len();
-        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if before_ok && after_ok {
-            return true;
+/// Whether the lowercased text has the term as a whole word, also
+/// with a common English or Indonesian ending ("orders",
+/// "belikan"). "buyer" does not match "buy".
+fn has_term(text: &str, term: &str) -> bool {
+    const ENDINGS: &[&str] = &["s", "es", "ed", "ing", "an", "kan", "nya", "lah"];
+    let bytes = text.as_bytes();
+    text.match_indices(term).any(|(start, _)| {
+        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+            return false;
         }
-        from = start + 1;
-    }
-    false
-}
-
-/// Destructive/irreversible keywords: always gate, even trusted
-/// or smart. EN + ID, word-boundary matched like checkout.
-pub fn is_destructive_text(text: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "delete",
-        "erase",
-        "remove permanently",
-        "destroy",
-        "format",
-        "uninstall",
-        "revoke",
-        "wipe",
-        "drop table",
-        "terminate",
-        "password",
-        "credential",
-        "secret key",
-        "api key",
-        "hapus permanen",
-        "menghapus",
-        "hapus semua",
-        "cabut akses",
-        "kata sandi",
-        "kredensial",
-        "kunci rahasia",
-    ];
-    let lower = text.to_lowercase();
-    WORDS.iter().any(|w| contains_word(&lower, w))
+        let rest = &text[start + term.len()..];
+        let ending = rest
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .map_or(rest, |end| &rest[..end]);
+        ending.is_empty() || ENDINGS.contains(&ending)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchedBy {
-    Site,
-    Category,
-    Chat,
-    Smart,
+    /// Nothing on the card needs asking.
+    Auto,
+    /// The user allowed the same request before.
+    Same,
+    /// The user read this card in the app and allowed it.
+    You,
 }
 
 impl MatchedBy {
     pub fn as_str(&self) -> &'static str {
         match self {
-            MatchedBy::Site => "site",
-            MatchedBy::Category => "category",
-            MatchedBy::Chat => "chat",
-            MatchedBy::Smart => "smart",
+            MatchedBy::Auto => "auto",
+            MatchedBy::Same => "same",
+            MatchedBy::You => "once",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    /// Trusted and not a money card: click Allow once.
-    Click(MatchedBy),
-    /// Enabled but not trusted (or a money card): leave the card
-    /// alone and surface it in the decision inbox.
-    Pending { checkout: bool },
-    /// Feature off, or a gate (locked / route blocked / sleeping
-    /// / unknown account) is closed: do nothing at all.
-    Ignore,
+/// The whole decision, pure and unit-tested: Some = click Allow
+/// once, None = ask the user. The caller checks the live gates first
+/// (account awake, app unlocked, route allowed).
+pub fn decide(config: &AutoApproveConfig, card: &Verdict) -> Option<MatchedBy> {
+    if !config.enabled {
+        return None;
+    }
+    if card.reason.is_none() {
+        return Some(MatchedBy::Auto);
+    }
+    let same = card.same.as_ref()?;
+    config
+        .allowed
+        .iter()
+        .any(|a| a.id == *same)
+        .then_some(MatchedBy::Same)
 }
 
-/// The whole trust decision, pure and unit-tested. `gates_open`
-/// is computed by the caller from live app state (account awake,
-/// app unlocked, route traffic allowed).
-pub fn decide(
-    config: &AutoApproveConfig,
-    gates_open: bool,
-    card: &CardReport,
-    chat_path: &str,
-) -> Decision {
-    if !config.enabled || !gates_open {
-        return Decision::Ignore;
-    }
-    if card.is_checkout() || is_destructive_text(&card.summary) {
-        return Decision::Pending {
-            checkout: card.is_checkout(),
-        };
-    }
-    // Site trust was granted from an open-site/download card; it
-    // must not silently cover send/post/upload to that site.
-    if !card.site.is_empty()
-        && config.trusted_sites.contains(&card.site)
-        && matches!(card.category(), Some("open-site") | Some("download"))
-    {
-        return Decision::Click(MatchedBy::Site);
-    }
-    if let Some(category) = card.category() {
-        if config
-            .trusted_categories
-            .iter()
-            .any(|trusted| trusted == category)
-        {
-            return Decision::Click(MatchedBy::Category);
-        }
-    }
-    if !chat_path.is_empty()
-        && config
-            .trusted_chats
-            .iter()
-            .any(|trusted| trusted == chat_path)
-    {
-        return Decision::Click(MatchedBy::Chat);
-    }
-    // Smart tier: only plainly low-risk categories auto-approve.
-    // External/destructive/money already gated above or by trust.
-    if config.smart && matches!(card.category(), Some("open-site") | Some("download")) {
-        return Decision::Click(MatchedBy::Smart);
-    }
-    Decision::Pending { checkout: false }
-}
-
-/// An unknown (or money) card waiting in the decision inbox.
-/// Memory only: after a restart the page re-reports cards that
-/// are still on screen.
+/// A card waiting in the decision inbox. Memory only: after a
+/// restart the page re-reports cards that are still on screen.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingCard {
     pub account_id: String,
     pub fingerprint: String,
-    pub site: String,
+    pub sites: Vec<String>,
     pub category: Option<String>,
     pub chat: String,
     pub summary: String,
-    pub checkout: bool,
+    /// The whole card text, for the user who allows it from here.
+    pub text: String,
+    pub reason: Option<Reason>,
+    /// The user may allow it from the app. Otherwise only on Muse's
+    /// own page.
+    pub can_allow: bool,
     pub first_seen: u64,
+    /// The report the verdict came from, for a later re-check and
+    /// for the exact-text check of the click script.
+    #[serde(skip)]
+    pub report: CardReport,
+}
+
+impl PendingCard {
+    pub fn new(account_id: &str, report: CardReport, chat: String, now: u64) -> Self {
+        let verdict = judge(&report);
+        Self {
+            account_id: account_id.to_string(),
+            fingerprint: report.fingerprint.clone(),
+            category: verdict.categories.first().map(|c| c.to_string()),
+            reason: verdict.reason,
+            can_allow: verdict.same.is_some(),
+            sites: verdict.sites,
+            chat,
+            summary: summary_of(&report.text),
+            text: readable_text(&report.text),
+            first_seen: now,
+            report,
+        }
+    }
+
+    /// What the click log keeps. The text of a sensitive card does
+    /// not belong on disk.
+    pub fn stored_summary(&self) -> String {
+        if self.reason == Some(Reason::Sensitive) {
+            self.question()
+        } else {
+            self.summary.clone()
+        }
+    }
+
+    /// The question only. On a sensitive card without words that hold
+    /// digits: those may be a code or a password.
+    pub fn question(&self) -> String {
+        let question = self.text.split_inclusive('?').next().unwrap_or_default();
+        let hide = self.reason == Some(Reason::Sensitive);
+        let words: Vec<&str> = question
+            .split(' ')
+            .map(|w| {
+                if hide && w.contains(|c: char| c.is_ascii_digit()) {
+                    "•••"
+                } else {
+                    w
+                }
+            })
+            .collect();
+        summary_of(&words.join(" "))
+    }
+}
+
+fn readable_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !is_invisible(*c))
+        .collect::<String>()
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn summary_of(text: &str) -> String {
+    readable_text(text).chars().take(SUMMARY_CAP).collect()
+}
+
+/// May this waiting card be clicked because the user allowed it by
+/// hand? `seen` is the text the user was shown: only that very card
+/// counts.
+pub fn may_allow(card: &PendingCard, seen: &str) -> bool {
+    card.can_allow && judge(&card.report).same.is_some() && card.text == seen
 }
 
 /// One auto-click, recorded after the page confirms the click.
@@ -636,7 +917,8 @@ pub struct LogEntry {
     pub chat: String,
     #[serde(default)]
     pub summary: String,
-    /// "site" | "category" | "chat"
+    /// "auto" | "same" | "once"; up to 0.3.2 also "site" |
+    /// "category" | "chat"
     #[serde(default)]
     pub matched_by: String,
 }
@@ -649,17 +931,10 @@ impl LogEntry {
         self.site = sanitize_site(&self.site).unwrap_or_default();
         self.category = self.category.filter(|c| CATEGORIES.contains(&c.as_str()));
         self.chat = sanitize_chat(&self.chat).unwrap_or_default();
-        self.summary = self
-            .summary
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-            .chars()
-            .take(SUMMARY_CAP)
-            .collect();
+        self.summary = summary_of(&self.summary);
         if !matches!(
             self.matched_by.as_str(),
-            "site" | "category" | "chat" | "smart"
+            "auto" | "same" | "once" | "site" | "category" | "chat"
         ) {
             self.matched_by = String::new();
         }
@@ -706,7 +981,7 @@ pub fn parse_signal(url: &Url) -> Option<Signal> {
         return None;
     }
     let query = url.query()?;
-    if query.len() > 4096 {
+    if query.len() > QUERY_CAP {
         return None;
     }
     let encoded = query.split('&').find_map(|pair| pair.strip_prefix("d="))?;
@@ -721,10 +996,7 @@ pub fn parse_signal(url: &Url) -> Option<Signal> {
         }
         let parsed: FingerprintOnly = serde_json::from_str(&decoded).ok()?;
         let fp = parsed.fingerprint;
-        if fp.is_empty()
-            || fp.len() > 32
-            || !fp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
+        if !valid_fingerprint(&fp) {
             return None;
         }
         Some(match kind {
@@ -758,22 +1030,22 @@ fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Shared page-side card finder. The same core runs on desktop
-/// (transport = intercepted navigation) and Android (transport =
-/// the per-account JS bridge); only the `send` function and the
-/// baked seed differ. A contract test compares the core across
-/// this file and `AutoApprove.kt`.
+/// Page-side card finder, shared by the init and click scripts.
 ///
-/// Rules that keep a fake card in chat history from being
-/// clicked: real visible enabled buttons, an Allow + Deny pair
-/// inside one bounded container with approval wording, never
-/// inside a `role="log"` transcript, never the page body.
+/// Rules that keep a fake or half-read card from being clicked:
+/// real visible enabled buttons, an Allow + Deny pair inside one
+/// bounded container with approval wording, never inside a
+/// `role="log"` transcript, never the page body. The card text
+/// reaches past a bare button row to the wording around it, so the
+/// rules in Rust see what the user would read.
 const PAGE_CORE: &str = r#"
-  var ALLOW = /^(allow|approve|accept|always allow|allow once|izinkan|setujui|terima|selalu izinkan)\b/;
-  var DENY = /^(deny|reject|decline|tolak|batalkan)\b/;
-  var CONTEXT = /(allow|approve|permission|izinkan|setujui|persetujuan)/;
-  var CHECKOUT = /(^|[^a-z0-9])(checkout|buy|buying|purchase|purchasing|pay|paying|payment|paid|order|ordering|price|pricing|cart|billing|invoice|refund|subscribe|subscription|credit card|debit card|bank transfer|total due|amount due|beli|membeli|pembelian|bayar|membayar|pembayaran|harga|keranjang|tagihan|langganan|pesan sekarang|kasir|transaksi|transfer uang|transfer dana|kartu kredit|kartu debit)([^a-z0-9]|$)/;
-  var CURRENCY = /(^|[^a-z0-9])(rp|idr|usd|eur|sgd|\$|€|£)\s?[0-9]|[0-9]\s?(ribu|juta|dollars?|dolar)([^a-z0-9]|$)/;
+  var ALLOW = /^(allow|approve|accept|always allow|izinkan|setujui|terima|selalu izinkan)\b/;
+  var DENY = /^(deny|don.t allow|reject|decline|tolak|jangan izinkan|batalkan|batal|cancel|not now|skip|no)\b/;
+  var LASTING = /\b(always|all|every|everything|forever|future|remember|session|don.t ask|selalu|semua|setiap|seterusnya|selamanya|ingat|sesi|jangan tanya)\b/;
+  var ONCE = /\b(once|this time|sekali)\b/;
+  var CONTEXT = /(allow|approve|permission|izinkan|izin|setujui|persetujuan)/;
+  var BUTTONS = 'button, [role="button"]';
+  var TEXT_CAP = 2000;
 
   function visible(el) {
     if (!el || el.disabled) return false;
@@ -786,21 +1058,58 @@ const PAGE_CORE: &str = r#"
       Number(style.opacity) !== 0;
   }
 
-  function label(el) {
-    var raw = (el.getAttribute && (el.getAttribute('aria-label') ||
-      el.getAttribute('title'))) || el.innerText || el.textContent || '';
-    return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  // In order and confirmed, see outbox.rs.
+  function send(kind, payload) {
+    window.__museDeckSignal('/__muse-deck-approve/' + kind + '?d=' +
+      encodeURIComponent(JSON.stringify(payload)));
   }
 
   function normalize(text) {
     return (text || '').replace(/\s+/g, ' ').trim();
   }
 
-  function isCheckout(text) {
-    var lower = (' ' + text.toLowerCase() + ' ')
-      .replace(/in order to/g, ' ')
-      .replace(/pay attention/g, ' ');
-    return CHECKOUT.test(lower) || CURRENCY.test(lower);
+  function shown(el) {
+    return normalize(el.innerText || el.textContent || '');
+  }
+
+  // The visible text the way it is seen: a space wherever boxes or
+  // gaps separate words, none inside a word or address. Null when
+  // there is too much to read.
+  function readable(box, withButtons) {
+    var out = '';
+    var budget = 1500;
+    function walk(node) {
+      if (--budget < 0) return;
+      if (node.nodeType === 3) { out += node.nodeValue; return; }
+      if (node.nodeType !== 1) return;
+      if (!withButtons && node.matches(BUTTONS)) { out += ' '; return; }
+      if (node.tagName === 'BR') { out += ' '; return; }
+      if (node.tagName === 'IMG') { out += ' ' + (node.alt || '') + ' '; return; }
+      if (/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(node.tagName)) return;
+      var style = getComputedStyle(node);
+      if (style.display === 'none') return;
+      var gap = !/^(inline|contents)$/.test(style.display) ||
+        parseFloat(style.marginLeft) > 0 || parseFloat(style.marginRight) > 0 ||
+        parseFloat(style.paddingLeft) > 0 || parseFloat(style.paddingRight) > 0;
+      if (gap) out += ' ';
+      for (var child = node.firstChild; child; child = child.nextSibling) walk(child);
+      if (gap) out += ' ';
+    }
+    walk(box);
+    return budget < 0 ? null : normalize(out);
+  }
+
+  function label(el) {
+    return (normalize(el.getAttribute('aria-label') || el.getAttribute('title')) ||
+      shown(el)).toLowerCase();
+  }
+
+  // Both the visible and the spoken label must be a plain allow.
+  function allowOnce(el) {
+    var text = label(el);
+    var seen = shown(el).toLowerCase();
+    return ALLOW.test(text) && !LASTING.test(text) &&
+      (!seen || (ALLOW.test(seen) && !LASTING.test(seen)));
   }
 
   function fingerprint(text) {
@@ -819,78 +1128,69 @@ const PAGE_CORE: &str = r#"
     return hex(h1) + hex(h2);
   }
 
-  function siteIn(text) {
-    var lower = text.toLowerCase();
-    var re = /([a-z0-9-]+(?:\.[a-z0-9-]+)+)/g;
-    var match;
-    while ((match = re.exec(lower)) !== null) {
-      var host = match[1].replace(/\.+$/, '');
-      var labels = host.split('.');
-      var tld = labels[labels.length - 1];
-      if (labels.length < 2 || tld.length < 2) continue;
-      if (!/^[a-z]+$/.test(tld)) continue;
-      if (host === 'muse.ai' || host.endsWith('.muse.ai')) continue;
-      if (/^(png|jpg|jpeg|gif|webp|svg|pdf|txt|md|zip|mp4|mp3|json|html)$/.test(tld)) continue;
-      var bad = false;
-      for (var i = 0; i < labels.length; i++) {
-        if (!labels[i] || labels[i].charAt(0) === '-' ||
-            labels[i].charAt(labels[i].length - 1) === '-') bad = true;
-      }
-      if (!bad) return host;
-    }
-    return '';
+  function isPage(node) {
+    return !node || node === document.body || node === document.documentElement ||
+      node.matches('main, [role="main"], [role="feed"], [role="log"]');
   }
 
-  // Find approval cards: a visible Allow button whose smallest
-  // ancestor container also holds a visible Deny button, with
-  // bounded card text and approval wording. One entry per card.
+  // From the smallest box around both buttons up to the whole
+  // card: as long as at most one other button joins (such as
+  // "Details"), the text around the pair belongs to it.
+  function wholeCard(box) {
+    var count = box.querySelectorAll(BUTTONS).length;
+    for (var i = 0; i < 8; i++) {
+      if (box.matches('dialog, [role="dialog"], [role="alertdialog"]')) break;
+      var up = box.parentElement;
+      if (isPage(up) || up.querySelectorAll(BUTTONS).length > count + 1) break;
+      if (shown(up).length > TEXT_CAP) break;
+      box = up;
+    }
+    return box;
+  }
+
   function findCards() {
-    var buttons = document.querySelectorAll('button, [role="button"]');
+    var buttons = document.querySelectorAll(BUTTONS);
     var cards = [];
-    var seenContainers = [];
-    for (var i = 0; i < buttons.length && i < 600; i++) {
-      var allowBtn = buttons[i];
-      if (!visible(allowBtn)) continue;
-      var text = label(allowBtn);
-      if (!text || text.length > 40 || !ALLOW.test(text)) continue;
-      if (allowBtn.closest && allowBtn.closest('[role="log"]')) continue;
-      var node = allowBtn.parentElement;
-      var container = null;
-      var denyBtn = null;
-      for (var depth = 0; node && depth < 10; depth++) {
-        if (node === document.body || node === document.documentElement) break;
-        var inner = node.querySelectorAll('button, [role="button"]');
-        if (inner.length > 8) break;
-        var found = null;
-        for (var j = 0; j < inner.length; j++) {
-          if (inner[j] === allowBtn || !visible(inner[j])) continue;
-          var denyText = label(inner[j]);
-          if (denyText && denyText.length <= 40 && DENY.test(denyText)) {
-            found = inner[j];
-            break;
-          }
-        }
-        if (found) {
-          container = node;
-          denyBtn = found;
-          break;
-        }
-        node = node.parentElement;
+    var seen = [];
+    for (var i = 0; i < buttons.length && i < 600 && cards.length < 5; i++) {
+      var first = buttons[i];
+      var text = label(first);
+      if (!text || text.length > 40 || !ALLOW.test(text) || !visible(first)) continue;
+      if (first.closest('[role="log"]')) continue;
+      var box = first.parentElement;
+      var pair = null;
+      for (var depth = 0; !isPage(box) && depth < 10; depth++) {
+        pair = Array.prototype.slice.call(box.querySelectorAll(BUTTONS));
+        if (pair.length > 8) { pair = null; break; }
+        if (pair.some(function (b) {
+          var t = label(b);
+          return t.length <= 40 && DENY.test(t) && visible(b);
+        })) break;
+        pair = null;
+        box = box.parentElement;
       }
-      if (!container || !denyBtn) continue;
-      if (seenContainers.indexOf(container) >= 0) continue;
-      if (container.closest && container.closest('[role="log"]')) continue;
-      var cardText = normalize(container.innerText || container.textContent || '');
-      if (cardText.length < 10 || cardText.length > 4000) continue;
+      if (!pair) continue;
+      box = wholeCard(box);
+      if (seen.indexOf(box) >= 0) continue;
+      seen.push(box);
+      var read = readable(box, true);
+      var cardText = read === null ? shown(box) : read;
       if (!CONTEXT.test(cardText.toLowerCase())) continue;
-      seenContainers.push(container);
+      // What is left without the buttons must say something.
+      var wording = readable(box, false) || '';
+      var allows = pair.filter(function (b) {
+        return visible(b) && label(b).length <= 40 && allowOnce(b);
+      });
+      var single = allows.filter(function (b) { return ONCE.test(label(b)); });
+      var target = single.length ? single[0] : allows[0];
       cards.push({
-        container: container,
-        allowBtn: allowBtn,
-        text: cardText,
+        // Two different plain allows without a "once": ambiguous.
+        allowBtn: target,
+        clear: !!target && (single.length === 1 || allows.length === 1) &&
+          wording.length >= 8 && read !== null && cardText.length <= TEXT_CAP,
+        text: cardText.slice(0, TEXT_CAP),
         fingerprint: fingerprint(cardText)
       });
-      if (cards.length >= 5) break;
     }
     return cards;
   }
@@ -930,12 +1230,6 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
     }}
   }}
 
-  function send(kind, payload) {{
-    try {{
-      location.assign('/__muse-deck-approve/' + kind + '?d=' +
-        encodeURIComponent(JSON.stringify(payload)));
-    }} catch (e) {{}}
-  }}
 
   var lastSentAt = {{}};
   var present = {{}};
@@ -943,6 +1237,8 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
   function scan() {{
     if (!enabled()) {{
       present = {{}};
+      // Switched on again: a card still waiting is news again.
+      lastSentAt = {{}};
       return;
     }}
     if (document.readyState !== 'complete') return;
@@ -950,33 +1246,33 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
     try {{ cards = findCards(); }} catch (e) {{ return; }}
     var now = Date.now();
     var stillPresent = {{}};
-    // Signals ride intercepted navigations: several assigns in
-    // one tick would replace each other and only the last card
-    // would arrive, so dispatch them staggered.
-    var queue = [];
     for (var i = 0; i < cards.length; i++) {{
       var card = cards[i];
       stillPresent[card.fingerprint] = true;
-      if (window.__museDeckAutoApproveClicked[card.fingerprint]) continue;
+      // Still here long after the click: the click did nothing, so
+      // report it again and let the user see it.
+      var clickedAt = window.__museDeckAutoApproveClicked[card.fingerprint];
+      if (clickedAt && now - clickedAt < 15000) continue;
       var last = lastSentAt[card.fingerprint] || 0;
       // Re-report a card that is still waiting every 20s, so a
-      // trust change, unlock, or route restore takes effect
+      // toggle, unlock, or route restore takes effect
       // without a page reload. Rust deduplicates.
       if (now - last < 20000) continue;
       lastSentAt[card.fingerprint] = now;
-      queue.push(['card', {{
+      send('card', {{
         fingerprint: card.fingerprint,
-        site: siteIn(card.text),
-        summary: card.text.slice(0, 240)
-      }}]);
+        text: card.text,
+        clear: card.clear
+      }});
     }}
     for (var fp in present) {{
-      if (!stillPresent[fp]) queue.push(['gone', {{ fingerprint: fp }}]);
+      if (stillPresent[fp]) continue;
+      // The same question asked again later is a new card.
+      delete window.__museDeckAutoApproveClicked[fp];
+      delete lastSentAt[fp];
+      send('gone', {{ fingerprint: fp }});
     }}
     present = stillPresent;
-    queue.forEach(function (item, index) {{
-      setTimeout(function () {{ send(item[0], item[1]); }}, index * 350);
-    }});
   }}
 
   window.__museDeckAutoApproveScan = scan;
@@ -987,9 +1283,9 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
     )
 }
 
-/// Push a toggle/trust change into a loaded page without
+/// Push a toggle into a loaded page without
 /// recreating the webview: force-write the flag, then scan now
-/// so a waiting trusted card proceeds immediately.
+/// so a waiting card proceeds immediately.
 pub fn update_script(enabled: bool, allow_loopback: bool) -> String {
     let loopback_check = if allow_loopback {
         " || h === '127.0.0.1' || h === 'localhost'"
@@ -1006,53 +1302,35 @@ pub fn update_script(enabled: bool, allow_loopback: bool) -> String {
     )
 }
 
-/// Click script eval'd by Rust after a trusted decision. It
-/// re-finds the exact card by fingerprint, re-verifies the
-/// visible Allow+Deny pair, that the reported summary really is
-/// part of the card text, and the checkout + destructive guards
-/// on the full card text, then clicks Allow once and confirms
-/// back. A card that changed or vanished is a miss, never a
-/// guess. The destructive re-check lives here, outside
-/// `PAGE_CORE`: Rust only ever saw the 240-char summary, so
-/// destructive wording past that cap (or added after the report)
-/// must still gate at click time. Keep the word list in sync
-/// with `is_destructive_text`.
-pub fn click_script(fingerprint: &str, summary: &str, allow_loopback: bool) -> String {
+/// Click script eval'd by Rust after `decide`. It
+/// re-finds the card by fingerprint and clicks its one-time allow
+/// button once, only while the whole card text is exactly the text
+/// that was judged. A card that changed or vanished is a miss,
+/// never a guess.
+pub fn click_script(card: &CardReport, allow_loopback: bool) -> String {
     let loopback_check = if allow_loopback {
         " || host === '127.0.0.1' || host === 'localhost'"
     } else {
         ""
     };
-    let fp_json = serde_json::to_string(fingerprint).unwrap_or_else(|_| "\"\"".into());
-    // Compare on a prefix: the summary is truncated at 240 chars.
-    let probe: String = summary.chars().take(120).collect();
-    let probe_json = serde_json::to_string(&probe).unwrap_or_else(|_| "\"\"".into());
+    let fp_json = js_string(&card.fingerprint);
+    let text_json = js_string(&card.text);
     format!(
         r#"(function () {{
   var host = location.hostname.toLowerCase();
   if (!(host === 'muse.ai' || host.endsWith('.muse.ai'){loopback_check})) return;
   window.__museDeckAutoApproveClicked = window.__museDeckAutoApproveClicked || {{}};
 {PAGE_CORE}
-  function send(kind, payload) {{
-    try {{
-      location.assign('/__muse-deck-approve/' + kind + '?d=' +
-        encodeURIComponent(JSON.stringify(payload)));
-    }} catch (e) {{}}
-  }}
-  var DESTRUCTIVE = /(^|[^a-z0-9])(delete|erase|remove permanently|destroy|format|uninstall|revoke|wipe|drop table|terminate|password|credential|secret key|api key|hapus permanen|menghapus|hapus semua|cabut akses|kata sandi|kredensial|kunci rahasia)([^a-z0-9]|$)/;
-  function isDestructive(text) {{ return DESTRUCTIVE.test(text.toLowerCase()); }}
   var target = {fp_json};
-  var probe = {probe_json};
+  var judged = {text_json};
   if (window.__museDeckAutoApproveClicked[target]) return;
   var cards;
   try {{ cards = findCards(); }} catch (e) {{ return; }}
   for (var i = 0; i < cards.length; i++) {{
     var card = cards[i];
     if (card.fingerprint !== target) continue;
-    if (probe && card.text.indexOf(probe) < 0) break;
-    if (isCheckout(card.text)) break;
-    if (isDestructive(card.text)) break;
-    window.__museDeckAutoApproveClicked[target] = true;
+    if (!card.clear || card.text !== judged) break;
+    window.__museDeckAutoApproveClicked[target] = Date.now();
     card.allowBtn.click();
     send('clicked', {{ fingerprint: target }});
     return;
@@ -1063,265 +1341,292 @@ pub fn click_script(fingerprint: &str, summary: &str, allow_loopback: bool) -> S
     )
 }
 
+/// A JSON string literal that is also safe inside a script.
+fn js_string(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "\"\"".into())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn config(enabled: bool) -> AutoApproveConfig {
+    const CHAT: &str = "/thread/abc-12345";
+
+    fn on() -> AutoApproveConfig {
         AutoApproveConfig {
-            enabled,
-            smart: false,
+            enabled: true,
             warned: true,
-            trusted_sites: vec!["example.com".to_string()],
-            trusted_categories: vec!["download".to_string()],
-            trusted_chats: vec!["/chat/abc".to_string()],
+            ..Default::default()
         }
     }
 
-    fn card(summary: &str) -> CardReport {
+    fn pending(text: &str) -> PendingCard {
+        PendingCard::new("a", report(text), String::new(), 1)
+    }
+
+    /// The config after the user allowed this card in the app.
+    fn after_allowing(text: &str) -> AutoApproveConfig {
+        let mut config = on();
+        if let Some(id) = judge(&report(text)).same {
+            config.remember(AllowedCard {
+                id,
+                label: pending(text).question(),
+                ts: 1,
+            });
+        }
+        config
+    }
+
+    fn report(text: &str) -> CardReport {
         CardReport {
-            fingerprint: "abc123".to_string(),
-            site: site_of(summary),
-            summary: summary.to_string(),
+            fingerprint: "abc123".into(),
+            text: text.into(),
+            clear: true,
         }
         .sanitized()
         .unwrap()
     }
 
-    fn site_of(summary: &str) -> String {
-        // Mirror the page script's first-site extraction loosely
-        // for tests: first dotted token that sanitizes.
-        summary
-            .split_whitespace()
-            .map(|token| {
-                token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
-            })
-            .find_map(sanitize_site)
-            .unwrap_or_default()
+    fn click(config: &AutoApproveConfig, text: &str) -> Option<MatchedBy> {
+        decide(config, &judge(&report(text)))
     }
 
     #[test]
     fn default_is_fully_off() {
         let config = AutoApproveConfig::default();
-        assert!(!config.enabled);
-        assert!(!config.warned);
-        assert!(config.trusted_sites.is_empty());
-        assert!(config.trusted_categories.is_empty());
-        assert!(config.trusted_chats.is_empty());
-        // Even a card that would match an (empty) trust list and
-        // open gates is ignored while off.
-        let card = card("Allow Muse to open example.com? Allow Deny");
-        assert_eq!(decide(&config, true, &card, "/chat/abc"), Decision::Ignore);
-    }
-
-    #[test]
-    fn trusted_site_category_and_chat_click() {
-        let config = config(true);
-        assert_eq!(
-            decide(
-                &config,
-                true,
-                &card("Allow Muse to open example.com? Allow Deny"),
-                "/chat/other"
-            ),
-            Decision::Click(MatchedBy::Site)
-        );
-        assert_eq!(
-            decide(
-                &config,
-                true,
-                &card("Allow Muse to download the report file? Allow Deny"),
-                "/chat/other"
-            ),
-            Decision::Click(MatchedBy::Category)
-        );
-        assert_eq!(
-            decide(
-                &config,
-                true,
-                &card("Allow Muse to do something new? Allow Deny"),
-                "/chat/abc"
-            ),
-            Decision::Click(MatchedBy::Chat)
-        );
-    }
-
-    #[test]
-    fn smart_auto_approves_low_risk_only() {
-        let mut config = config(true);
-        config.smart = true;
-        config.trusted_sites.clear();
-        config.trusted_categories.clear();
-        config.trusted_chats.clear();
-        // Low risk: open site / download click without trust.
-        assert_eq!(
-            decide(
-                &config,
-                true,
-                &card("Allow Muse to open example.org? Allow Deny"),
-                "/chat/x"
-            ),
-            Decision::Click(MatchedBy::Smart)
-        );
-        // External send/post/upload still gate without trust.
-        for text in [
-            "Allow Muse to send a message to the group? Allow Deny",
-            "Allow Muse to post this update? Allow Deny",
-            "Allow Muse to upload the file? Allow Deny",
-        ] {
-            assert_eq!(
-                decide(&config, true, &card(text), "/chat/x"),
-                Decision::Pending { checkout: false },
-                "{text}"
-            );
-        }
-        // Destructive + money always gate, even smart/trusted.
-        config.trusted_sites = vec!["example.com".to_string()];
-        for text in [
-            "Allow Muse to delete all files on example.com? Allow Deny",
-            "Allow Muse to open example.com checkout, price Rp150.000? Allow Deny",
-            "Izinkan Muse menghapus semua data? Allow Deny",
-        ] {
-            assert!(
-                matches!(
-                    decide(&config, true, &card(text), "/chat/x"),
-                    Decision::Pending { .. }
-                ),
-                "{text}"
-            );
-        }
-        // Smart off by default.
-        assert!(!AutoApproveConfig::default().smart);
-    }
-
-    #[test]
-    fn unknown_card_is_pending_never_clicked() {
-        let config = config(true);
-        assert_eq!(
-            decide(
-                &config,
-                true,
-                &card("Allow Muse to open unknown-site.example.org? Allow Deny"),
-                "/chat/other"
-            ),
-            Decision::Pending { checkout: false }
-        );
-        // Trust is per account: another account's empty lists do
-        // not inherit this account's trust.
-        let other = AutoApproveConfig {
-            enabled: true,
-            warned: true,
-            ..Default::default()
+        assert!(!config.enabled && !config.warned);
+        let text = "Allow Muse to join a VPN? Allow Deny";
+        let off = AutoApproveConfig {
+            enabled: false,
+            ..after_allowing(text)
         };
-        assert_eq!(
-            decide(
-                &other,
-                true,
-                &card("Allow Muse to open example.com? Allow Deny"),
-                "/chat/abc"
-            ),
-            Decision::Pending { checkout: false }
-        );
-    }
-
-    #[test]
-    fn closed_gates_never_click() {
-        // Locked app, blocked route, sleeping account: the caller
-        // folds all of these into gates_open = false.
-        let config = config(true);
-        let card = card("Allow Muse to open example.com? Allow Deny");
-        assert_eq!(decide(&config, false, &card, "/chat/abc"), Decision::Ignore);
-    }
-
-    #[test]
-    fn checkout_never_clicks_even_when_trusted() {
-        let config = config(true);
-        for summary in [
-            "Allow Muse to complete checkout on example.com? Allow Deny",
-            "Allow Muse to buy this item on example.com? Allow Deny",
-            "Allow Muse to pay for the order on example.com? Allow Deny",
-            "Allow Muse to download the invoice from example.com? Allow Deny",
-            "Izinkan Muse membeli barang di example.com? Izinkan Tolak",
-            "Izinkan Muse membayar tagihan di example.com? Izinkan Tolak",
-            "Allow Muse to open example.com, total Rp 150.000? Allow Deny",
-            "Allow Muse to open example.com for $12? Allow Deny",
-            "Izinkan Muse membuka example.com seharga 50 ribu? Izinkan Tolak",
-            "Allow Muse to subscribe on example.com? Allow Deny",
-            "Allow Muse to place the order in the cart? Allow Deny",
-            "Izinkan Muse checkout di example.com? Izinkan Tolak",
-        ] {
-            assert_eq!(
-                decide(&config, true, &card(summary), "/chat/abc"),
-                Decision::Pending { checkout: true },
-                "{summary}"
-            );
+        for config in [config, off] {
+            assert_eq!(click(&config, "Allow Muse to open example.com?"), None);
+            assert_eq!(click(&config, text), None);
         }
     }
 
     #[test]
-    fn checkout_false_friends_stay_clickable() {
-        // "in order to" / "pay attention" / "buyer" are not money.
-        assert!(!is_checkout_text(
-            "Allow Muse to open example.com in order to read it"
+    fn everything_without_a_reason_to_ask_is_clicked() {
+        for text in [
+            "Allow Muse to open unknown.net? Allow Deny",
+            "Izinkan Muse membuka https://example.com/a?b=1? Izinkan Tolak",
+            "Allow Muse to send an email to Budi? Allow Deny",
+            "Allow Muse to download and upload the file? Allow Deny",
+            "Allow Muse to post a comment? Allow Deny",
+            "Allow Muse to do something new? Allow Deny",
+        ] {
+            assert_eq!(click(&on(), text), Some(MatchedBy::Auto), "{text}");
+        }
+    }
+
+    const TAILSCALE: &str = "Allow SigmaRoy666 to join a Tailscale network in Tailscale? SigmaRoy666 ingin menyambungkan komputer ini ke jaringan Tailscale. This task comes from the side chat \u{201c}Interpretation of OIOIOI message\u{201d}. Request Registers this device with its configured login server. Allow Always allow Deny";
+
+    #[test]
+    fn a_network_card_asks_once_then_runs() {
+        let verdict = judge(&report(TAILSCALE));
+        assert_eq!(verdict.reason, Some(Reason::Network));
+        // Not "send-message", which is only in the chat title.
+        assert_eq!(verdict.categories, ["device"]);
+        assert_eq!(click(&on(), TAILSCALE), None);
+        let config = after_allowing(TAILSCALE);
+        assert_eq!(click(&config, TAILSCALE), Some(MatchedBy::Same));
+        // Muse explains the same request in other words.
+        let reworded = TAILSCALE.replace("ingin menyambungkan", "mau menghubungkan lagi");
+        assert_eq!(click(&config, &reworded), Some(MatchedBy::Same));
+        for other in [
+            TAILSCALE.replace("in Tailscale?", "in ZeroTier?"),
+            TAILSCALE.replace("Request", "Request evil.example.com"),
+            TAILSCALE.replace("Request", "Request delete all files"),
+            TAILSCALE.replace("Request", "Request pay $5"),
+        ] {
+            assert_eq!(click(&config, &other), None, "{other}");
+        }
+        // A question that says nothing about the network needs the
+        // whole card to be the same.
+        let vague = "Allow Muse to run a command? ssh one Allow Deny";
+        let config = after_allowing(vague);
+        assert_eq!(click(&config, vague), Some(MatchedBy::Same));
+        assert_eq!(click(&config, &vague.replace("one", "two")), None);
+    }
+
+    #[test]
+    fn allowing_needs_the_very_card_the_user_read() {
+        let plain = pending("Allow Muse to join\u{202e} a VPN? Allow Deny");
+        assert_eq!(plain.text, "Allow Muse to join a VPN? Allow Deny");
+        assert!(may_allow(&plain, &plain.text));
+        assert!(!may_allow(&plain, "Allow Muse to open example.com?"));
+        // Longer than the summary: the user still gets all of it.
+        let long = pending(&format!(
+            "Allow Muse to delete: {}? Allow",
+            "halo ".repeat(90)
         ));
-        assert!(!is_checkout_text(
-            "Allow Muse to pay attention to example.com"
+        assert!(long.text.len() > SUMMARY_CAP && long.text.ends_with("Allow"));
+        assert!(!may_allow(&long, &long.summary));
+        let pay = pending("Allow Muse to pay $12 on shop.example.com? Allow Deny");
+        assert!(!pay.can_allow && !may_allow(&pay, &pay.text));
+        let mut stuck = pending("Allow Muse to join a VPN? Allow Deny");
+        stuck.can_allow = false;
+        assert!(!may_allow(&stuck, &stuck.text));
+    }
+
+    #[test]
+    fn a_sensitive_card_keeps_no_secret_on_disk() {
+        let card = pending("Allow Muse to enter the password hunter2? Use hunter2 Allow Deny");
+        assert_eq!(
+            card.stored_summary(),
+            "Allow Muse to enter the password •••"
+        );
+        assert_eq!(
+            pending(TAILSCALE).question(),
+            "Allow SigmaRoy666 to join a Tailscale network in Tailscale?"
+        );
+        let config = after_allowing(&card.text);
+        assert!(!serde_json::to_string(&config).unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn money_is_never_clicked() {
+        for text in [
+            "Allow Muse to complete checkout on example.com?",
+            "Allow Muse to buy this item?",
+            "Allow Muse to pay for it?",
+            "Allow Muse to place 2 orders?",
+            "Allow Muse to download the invoices from example.com?",
+            "Allow Muse to subscribe on example.com?",
+            "Allow Muse to start a free trial?",
+            "Allow Muse to donate on example.com?",
+            "Allow Muse to finish the booking on example.com?",
+            "Allow Muse to open paypal.com?",
+            "Allow Muse to open example.com/checkout?",
+            "Allow Muse to open example.com for $12?",
+            "Allow Muse to open example.com for US$12?",
+            "Allow Muse to open example.com for 12 USD?",
+            "Allow Muse to open example.com for 9,99 €?",
+            "Allow Muse to open example.com, 10 dollars?",
+            "Allow Muse to b\u{200b}uy this item?",
+            "Izinkan Muse membeli barang di example.com?",
+            "Izinkan Muse membelikan pulsa? Harganya nanti",
+            "Izinkan Muse membayar tagihan?",
+            "Izinkan Muse membuat pesanan di example.com?",
+            "Izinkan Muse memesan tiket?",
+            "Izinkan Muse isi saldo GoPay?",
+            "Izinkan Muse berdonasi?",
+            "Izinkan Muse membuka example.com, total Rp 150.000?",
+            "Izinkan Muse membuka example.com, total Rp150.000?",
+            "Izinkan Muse membuka example.com, 50rb?",
+            "Izinkan Muse membuka example.com, 50 ribu?",
+            "Izinkan Muse membuka example.com, 1,5 juta?",
+        ] {
+            let verdict = judge(&report(text));
+            assert_eq!(verdict.reason, Some(Reason::Payment), "{text}");
+            assert_eq!(click(&after_allowing(text), text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn sensitive_actions_ask_until_the_same_was_allowed() {
+        for text in [
+            "Allow Muse to delete all files on example.com?",
+            "Allow Muse to remove the page?",
+            "Allow Muse to enter your password on example.com?",
+            "Allow Muse to read the verification code?",
+            "Allow Muse to use the OTP?",
+            "Allow Muse to accept the terms on example.com?",
+            "Izinkan Muse menghapus semua data?",
+            "Izinkan Muse hapus berkas ini?",
+            "Izinkan Muse memakai kata sandi?",
+            "Izinkan Muse menyetujui syarat dan ketentuan?",
+        ] {
+            let verdict = judge(&report(text));
+            assert_eq!(verdict.reason, Some(Reason::Sensitive), "{text}");
+            assert_eq!(click(&on(), text), None, "{text}");
+            let config = after_allowing(text);
+            assert_eq!(click(&config, text), Some(MatchedBy::Same), "{text}");
+            // One word more is another request.
+            assert_eq!(click(&config, &format!("{text} all")), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn unreadable_cards_are_never_clicked() {
+        let mut unclear = report("Allow Muse to open example.com? Always allow Deny");
+        unclear.clear = false;
+        let too_long = report(&format!(
+            "Allow Muse to open example.com? {}",
+            "a ".repeat(1500)
         ));
-        assert!(!is_checkout_text(
-            "Allow Muse to open buyer-guide.example.com"
-        ));
-        assert!(!is_checkout_text("Izinkan Muse membuka example.com"));
+        for card in [
+            unclear,
+            too_long,
+            report("Allow Muse to 购买 this on example.com?"),
+            report("Allow Muse to b\u{443}y this on example.com?"), // Cyrillic "y"
+        ] {
+            let verdict = judge(&card);
+            assert_eq!(verdict.reason, Some(Reason::Unclear), "{card:?}");
+            assert!(verdict.same.is_none() && decide(&on(), &verdict).is_none());
+        }
+    }
+
+    #[test]
+    fn a_danger_past_the_summary_still_counts() {
+        let text = format!(
+            "Allow Muse to open example.com? {} It will pay the bill.",
+            "Muse reads the page for you. ".repeat(12)
+        );
+        let card = pending(&text);
+        assert!(!card.summary.contains("pay"));
+        assert_eq!(card.reason, Some(Reason::Payment));
+    }
+
+    #[test]
+    fn harmless_words_do_not_block() {
+        for text in [
+            "Allow Muse to open example.com in order to read it?",
+            "Allow Muse to pay attention to example.com?",
+            "Allow Muse to open buyer-guide.example.com?",
+            "Allow Muse to open the news feed on example.com?",
+            "Allow Muse to open example.com, 3 pages?",
+            "Izinkan Muse membuka situs example.com?",
+        ] {
+            assert_eq!(judge(&report(text)).reason, None, "{text}");
+        }
     }
 
     #[test]
     fn categories_are_derived_from_card_text() {
-        let cases = [
-            ("Allow Muse to open example.com?", Some("open-site")),
-            ("Izinkan Muse membuka situs berita?", Some("open-site")),
-            (
-                "Allow Muse to send an email to the team?",
-                Some("send-email"),
-            ),
-            ("Izinkan Muse mengirim surel?", Some("send-email")),
-            (
-                "Allow Muse to send a message on WhatsApp?",
-                Some("send-message"),
-            ),
-            ("Izinkan Muse kirim pesan ke grup?", Some("send-message")),
-            ("Allow Muse to post this update?", Some("post")),
-            ("Izinkan Muse posting pengumuman?", Some("post")),
-            ("Allow Muse to download the file?", Some("download")),
-            ("Izinkan Muse mengunduh berkas?", Some("download")),
-            ("Allow Muse to unduh the file?", Some("download")),
-            ("Allow Muse to upload the photo?", Some("upload")),
-            ("Izinkan Muse unggah foto?", Some("upload")),
-            ("Allow Muse to use the Gmail connector?", Some("send-email")),
-            ("Allow Muse to use this connector?", Some("connector")),
-            ("Izinkan Muse memakai konektor ini?", Some("connector")),
-            ("Allow Muse to access your device?", Some("device")),
-            ("Izinkan Muse mengakses perangkat?", Some("device")),
-            ("Allow Muse to do something entirely new?", None),
-        ];
-        for (text, want) in cases {
-            assert_eq!(category_for(text, false), want, "{text}");
+        for (text, want) in [
+            ("Allow Muse to open example.com?", "open-site"),
+            ("Izinkan Muse membuka situs berita?", "open-site"),
+            ("Allow Muse to open mail.example.com?", "open-site"),
+            ("Allow Muse to send an email to the team?", "send-email"),
+            ("Izinkan Muse mengirim surel?", "send-email"),
+            ("Allow Muse to send a message to Budi?", "send-message"),
+            ("Izinkan Muse kirim pesan ke grup?", "send-message"),
+            ("Allow Muse to post this update?", "post"),
+            ("Izinkan Muse posting pengumuman?", "post"),
+            ("Allow Muse to open and download the file?", "download"),
+            ("Izinkan Muse mengunduh berkas?", "download"),
+            ("Allow Muse to upload the photo?", "upload"),
+            ("Izinkan Muse unggah foto?", "upload"),
+            ("Allow Muse to use this connector?", "connector"),
+            ("Izinkan Muse memakai konektor ini?", "connector"),
+            ("Allow Muse to access your device?", "device"),
+            ("Izinkan Muse mengakses perangkat?", "device"),
+        ] {
+            assert_eq!(judge(&report(text)).categories, [want], "{text}");
         }
-        // A named site with no keyword is an open-site card.
-        assert_eq!(
-            category_for("Allow Muse to use example.com?", true),
-            Some("open-site")
-        );
-        for category in CATEGORIES {
-            assert!(sanitize_trust_value("category", category).is_some());
-        }
-        assert!(sanitize_trust_value("category", "everything").is_none());
+        assert!(judge(&report("Allow Muse to do something new?"))
+            .categories
+            .is_empty());
     }
 
     #[test]
     fn site_and_chat_validation() {
-        assert_eq!(
-            sanitize_site("Example.COM."),
-            Some("example.com".to_string())
-        );
+        assert_eq!(sanitize_site("Example.COM."), Some("example.com".into()));
         for bad in [
             "",
             "example",
@@ -1337,170 +1642,134 @@ mod tests {
         ] {
             assert_eq!(sanitize_site(bad), None, "{bad}");
         }
-        assert_eq!(
-            sanitize_chat("/chat/abc-123"),
-            Some("/chat/abc-123".to_string())
-        );
-        for bad in ["", "/", "chat/abc", "/chat/a b", "/chat/abc?x=1"] {
+        assert_eq!(sanitize_chat(CHAT), Some(CHAT.into()));
+        for bad in [
+            "",
+            "/",
+            "/settings",
+            "/thread",
+            "/thread/",
+            "/thread/short",
+            "thread/abc-12345",
+            "/thread/abc-12345/",
+            "/thread/abc 12345",
+            "/thread/abc-12345?x=1",
+        ] {
             assert_eq!(sanitize_chat(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn forged_site_claim_is_dropped() {
-        // The report claims a trusted site the card text never
-        // names: the site is dropped, so site trust cannot fire.
-        let forged = CardReport {
-            fingerprint: "abc123".to_string(),
-            site: "example.com".to_string(),
-            summary: "Allow Muse to do something else? Allow Deny".to_string(),
+        for category in CATEGORIES {
+            assert!(CATEGORY_RULES.iter().any(|(c, _)| c == category));
         }
-        .sanitized()
-        .unwrap();
-        assert_eq!(forged.site, "");
-        assert_eq!(
-            decide(&config(true), true, &forged, "/chat/other"),
-            Decision::Pending { checkout: false }
-        );
     }
 
     #[test]
     fn sanitized_config_caps_and_force_off() {
-        let raw = AutoApproveConfig {
-            enabled: true,
-            smart: true,
-            warned: true,
-            trusted_sites: vec![
-                "example.com".to_string(),
-                "EXAMPLE.com".to_string(),
-                "muse.ai".to_string(),
-                "not a site".to_string(),
-            ],
-            trusted_categories: vec!["download".to_string(), "everything".to_string()],
-            trusted_chats: vec!["/chat/abc".to_string(), "/".to_string()],
+        let entry = |id: String| AllowedCard {
+            id,
+            label: "x".repeat(500),
+            ts: 1,
         };
+        let mut raw = on();
+        raw.allowed = (0..ALLOWED_CAP + 5)
+            .map(|n| entry(format!("{n:064x}")))
+            .collect();
+        raw.allowed.push(entry("not-a-hash".into()));
+        raw.allowed.push(raw.allowed[50].clone());
         let cleaned = raw.clone().sanitized(false);
         assert!(cleaned.enabled);
-        assert_eq!(cleaned.trusted_sites, vec!["example.com".to_string()]);
-        assert_eq!(cleaned.trusted_categories, vec!["download".to_string()]);
-        assert_eq!(cleaned.trusted_chats, vec!["/chat/abc".to_string()]);
-        // Backup import: clicking can never arrive switched on.
+        assert_eq!(cleaned.allowed.len(), ALLOWED_CAP);
+        assert_eq!(cleaned.allowed[0].id, format!("{:064x}", 5));
+        assert_eq!(cleaned.allowed[0].label.len(), SUMMARY_CAP);
+        // Backup import: nothing can arrive switched on or allowed.
         let imported = raw.sanitized(true);
-        assert!(!imported.enabled);
-        assert!(!imported.warned);
-        assert_eq!(imported.trusted_sites.len(), 1);
+        assert!(!imported.enabled && !imported.warned && imported.allowed.is_empty());
+        // Written by 0.3.2: the old trust lists are simply gone.
+        let old = r#"{"enabled":true,"warned":true,"trustedSites":["example.com"]}"#;
+        let old: AutoApproveConfig = serde_json::from_str(old).unwrap();
+        assert!(old.enabled && old.allowed.is_empty());
     }
 
     #[test]
     fn log_is_capped_and_sanitized() {
+        let entry = LogEntry {
+            ts: 1,
+            account_id: "a1".into(),
+            site: "muse.ai".into(),
+            category: Some("everything".into()),
+            chat: "/".into(),
+            summary: "x".repeat(500),
+            matched_by: "forged".into(),
+        };
         let mut log = Vec::new();
-        for i in 0..(LOG_CAP + 5) {
+        for ts in 0..(LOG_CAP as u64 + 5) {
             push_log(
                 &mut log,
                 LogEntry {
-                    ts: i as u64,
-                    account_id: "a1".to_string(),
-                    site: "example.com".to_string(),
-                    category: Some("open-site".to_string()),
-                    chat: "/chat/abc".to_string(),
-                    summary: "Allow Muse to open example.com?".to_string(),
-                    matched_by: "site".to_string(),
+                    ts,
+                    ..entry.clone()
                 },
             );
         }
-        assert_eq!(log.len(), LOG_CAP);
-        assert_eq!(log[0].ts, 5);
-        let cleaned = sanitize_log(vec![LogEntry {
-            ts: 1,
-            account_id: "a1".to_string(),
-            site: "muse.ai".to_string(),
-            category: Some("everything".to_string()),
-            chat: "/".to_string(),
-            summary: "x".repeat(500),
-            matched_by: "forged".to_string(),
-        }]);
-        assert_eq!(cleaned[0].site, "");
-        assert_eq!(cleaned[0].category, None);
-        assert_eq!(cleaned[0].chat, "");
-        assert_eq!(cleaned[0].summary.chars().count(), SUMMARY_CAP);
-        assert_eq!(cleaned[0].matched_by, "");
-        // "smart" is a real matched_by the click path writes; the
-        // sanitizer must not blank it on load/backup.
-        let smart = sanitize_log(vec![LogEntry {
-            matched_by: "smart".to_string(),
-            ..cleaned[0].clone()
-        }]);
-        assert_eq!(smart[0].matched_by, "smart");
+        assert_eq!((log.len(), log[0].ts), (LOG_CAP, 5));
+        let cleaned = &sanitize_log(vec![entry])[0];
+        assert_eq!((cleaned.site.as_str(), cleaned.chat.as_str()), ("", ""));
+        assert_eq!(cleaned.category, None);
+        assert_eq!(cleaned.summary.chars().count(), SUMMARY_CAP);
+        assert_eq!(cleaned.matched_by, "");
+    }
+
+    fn signal(kind: &str, json: &str) -> Option<Signal> {
+        let encoded: String = json.bytes().map(|b| format!("%{b:02X}")).collect();
+        let url = format!("https://muse.ai/__muse-deck-approve/{kind}?d={encoded}");
+        let url = Url::parse(&url).unwrap();
+        assert!(is_signal(&url));
+        parse_signal(&url)
     }
 
     #[test]
     fn signal_parsing_is_strict() {
-        let payload = "%7B%22fingerprint%22%3A%22abc123%22%2C%22site%22%3A%22example.com%22%2C%22summary%22%3A%22Allow%20Claude%20to%20open%20example.com%3F%20Allow%20Deny%22%7D";
-        let url = Url::parse(&format!(
-            "https://muse.ai/__muse-deck-approve/card?d={payload}"
-        ))
-        .unwrap();
-        assert!(is_signal(&url));
-        match parse_signal(&url) {
-            Some(Signal::Card(card)) => {
-                assert_eq!(card.site, "example.com");
-            }
+        let text = "Allow C++ on example.com? ".to_string() + &"ü".repeat(1900);
+        let json = serde_json::json!({"fingerprint": "abc123", "text": text, "clear": true});
+        match signal("card", &json.to_string()) {
+            Some(Signal::Card(card)) => assert!(card.clear && card.text == text),
             other => panic!("expected card, got {other:?}"),
         }
-        for raw in [
-            "https://muse.ai/__muse-deck-approve/card",
-            "https://muse.ai/__muse-deck-approve/card?d=not-json",
-            "https://muse.ai/__muse-deck-approve/enable?d=%7B%7D",
-            "https://muse.ai/__muse-deck-approve/clicked?d=%7B%22fingerprint%22%3A%22a%20b%22%7D",
-            "https://muse.ai/chat/abc",
-        ] {
-            assert_eq!(parse_signal(&Url::parse(raw).unwrap()), None, "{raw}");
+        // A report without the flag counts as unreadable.
+        match signal("card", r#"{"fingerprint":"abc123","text":"Allow?"}"#) {
+            Some(Signal::Card(card)) => assert!(!card.clear),
+            other => panic!("expected card, got {other:?}"),
         }
-        let clicked = Url::parse(
-            "https://muse.ai/__muse-deck-approve/clicked?d=%7B%22fingerprint%22%3A%22abc123%22%7D",
-        )
-        .unwrap();
         assert_eq!(
-            parse_signal(&clicked),
-            Some(Signal::Clicked("abc123".to_string()))
+            signal("clicked", r#"{"fingerprint":"abc123"}"#),
+            Some(Signal::Clicked("abc123".into()))
         );
-        // encodeURIComponent leaves a literal '+' alone; decoding
-        // it as a space corrupts summaries like "C++" and the
-        // click probe then misses the card.
-        let plus = Url::parse(
-            "https://muse.ai/__muse-deck-approve/card?d=%7B%22fingerprint%22%3A%22abc123%22%2C%22site%22%3A%22example.com%22%2C%22summary%22%3A%22Allow%20C++%20on%20example.com%3F%20Allow%20Deny%22%7D",
-        )
-        .unwrap();
-        match parse_signal(&plus) {
-            Some(Signal::Card(card)) => assert!(card.summary.contains("C++"), "{}", card.summary),
-            other => panic!("expected card, got {other:?}"),
+        for (kind, json) in [
+            ("card", "not-json"),
+            ("card", r#"{"fingerprint":"abc123","text":" "}"#),
+            ("enable", "{}"),
+            ("clicked", r#"{"fingerprint":"a b"}"#),
+        ] {
+            assert_eq!(signal(kind, json), None, "{kind} {json}");
         }
+        let plain = Url::parse("https://muse.ai/__muse-deck-approve/card").unwrap();
+        assert_eq!(parse_signal(&plain), None);
+        assert!(!is_signal(
+            &Url::parse("https://muse.ai/thread/abc").unwrap()
+        ));
     }
 
     #[test]
-    fn scripts_carry_the_guards() {
-        let init = init_script(false, false);
-        assert!(init.contains("/__muse-deck-approve/"));
-        assert!(init.contains("role=\"log\""), "transcript exclusion");
-        assert!(init.contains("var seed = false"));
-        assert!(!init.contains("127.0.0.1"), "no loopback in production");
-        let smoke = init_script(true, true);
-        assert!(smoke.contains("127.0.0.1"));
-        assert!(smoke.contains("var seed = true"));
-        let update = update_script(true, false);
-        assert!(update.contains("__museDeckAutoApprove', '1'"));
-        assert!(!update.contains("127.0.0.1"));
-        let click = click_script("abc123", "Allow Muse to open example.com?", false);
-        assert!(click.contains("isCheckout(card.text)"));
-        // Destructive wording past the 240-char summary cap must
-        // still gate at click time, on the full card text.
-        assert!(click.contains("isDestructive(card.text)"));
-        assert!(click.contains("delete"));
-        assert!(click.contains("hapus permanen"));
-        assert!(click.contains("__museDeckAutoApproveClicked[target] = true"));
-        // Every native checkout keyword is also in the page copy.
-        for keyword in CHECKOUT_KEYWORDS {
-            assert!(init.contains(keyword), "page script missing {keyword}");
+    fn scripts_stay_on_muse_and_carry_the_exact_text() {
+        assert!(init_script(false, false).contains("var seed = false"));
+        for script in [
+            init_script(true, false),
+            update_script(true, false),
+            click_script(&report("Allow?"), false),
+        ] {
+            assert!(!script.contains("127.0.0.1"), "no loopback in production");
+            assert!(script.contains("muse.ai"));
         }
+        let click = click_script(&report("Allow \"x\"\u{2028}</script>?"), false);
+        assert!(click.contains(r#"var judged = "Allow \"x\"\u2028</script>?";"#));
     }
 }

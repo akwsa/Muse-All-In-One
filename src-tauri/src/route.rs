@@ -23,16 +23,6 @@ pub enum RoutePref {
         port: u16,
         username: String,
     },
-    /// Optional VLESS/VMess route via the bundled Xray core.
-    /// `profile_id` points at an alt profile in the store; the link
-    /// itself stays in the encrypted vault.
-    Xray {
-        profile_id: String,
-    },
-    /// Optional SSH tunnel route to the user's own VPS.
-    Ssh {
-        profile_id: String,
-    },
 }
 
 impl RoutePref {
@@ -41,23 +31,12 @@ impl RoutePref {
     }
 
     /// Short stable kind label for status/diagnostics ("direct",
-    /// "vpn", "manual", "xray", "ssh"). Never contains secrets.
+    /// "vpn", "manual"). Never contains secrets.
     pub fn kind_label(&self) -> &'static str {
         match self {
             RoutePref::Direct => "direct",
             RoutePref::Vpn => "vpn",
             RoutePref::Manual { .. } => "manual",
-            RoutePref::Xray { .. } => "xray",
-            RoutePref::Ssh { .. } => "ssh",
-        }
-    }
-
-    pub fn alt_profile_id(&self) -> Option<&str> {
-        match self {
-            RoutePref::Xray { profile_id } | RoutePref::Ssh { profile_id } => {
-                Some(profile_id.as_str())
-            }
-            _ => None,
         }
     }
 }
@@ -79,15 +58,12 @@ pub fn manual_route_valid(proxy_type: &str, host: &str, port: u16) -> bool {
 }
 
 /// The remembered previous non-direct route, if it still points at
-/// something real. `alt_kind` resolves an alternative-route profile
-/// id to its kind ("vless" | "vmess" | "ssh"). A dangling or
-/// kind-mismatched reference (profile deleted, hand-edited state,
-/// backup from another machine) is dropped, never restored: the
+/// something real. A dangling reference (profile deleted,
+/// hand-edited state, backup from another machine) is dropped, never restored: the
 /// toggle-off path must not resurrect a route that cannot exist.
-pub fn sanitized_previous_route<'a>(
+pub fn sanitized_previous_route(
     previous: Option<&RoutePref>,
     has_vpn_profile: bool,
-    alt_kind: impl Fn(&str) -> Option<&'a str>,
 ) -> Option<RoutePref> {
     match previous? {
         RoutePref::Direct => None,
@@ -103,20 +79,6 @@ pub fn sanitized_previous_route<'a>(
             port: *port,
             username: username.clone(),
         }),
-        RoutePref::Xray { profile_id } => {
-            alt_kind(profile_id)
-                .filter(|kind| *kind != "ssh")
-                .map(|_| RoutePref::Xray {
-                    profile_id: profile_id.clone(),
-                })
-        }
-        RoutePref::Ssh { profile_id } => {
-            alt_kind(profile_id)
-                .filter(|kind| *kind == "ssh")
-                .map(|_| RoutePref::Ssh {
-                    profile_id: profile_id.clone(),
-                })
-        }
     }
 }
 
@@ -124,12 +86,11 @@ pub fn sanitized_previous_route<'a>(
 /// remembered previous route when it is still real, otherwise the
 /// VPN when a profile exists, otherwise nothing (the caller stays
 /// Direct and says so honestly instead of inventing a route).
-pub fn restorable_previous_route<'a>(
+pub fn restorable_previous_route(
     previous: Option<&RoutePref>,
     has_vpn_profile: bool,
-    alt_kind: impl Fn(&str) -> Option<&'a str>,
 ) -> Option<RoutePref> {
-    sanitized_previous_route(previous, has_vpn_profile, alt_kind)
+    sanitized_previous_route(previous, has_vpn_profile)
         .or_else(|| has_vpn_profile.then_some(RoutePref::Vpn))
 }
 
@@ -573,36 +534,28 @@ mod tests {
 
     #[test]
     fn previous_route_restore_matrix() {
-        let no_alt = |_: &str| None;
         // Nothing remembered, no VPN profile: nothing to restore.
-        assert_eq!(restorable_previous_route(None, false, no_alt), None);
+        assert_eq!(restorable_previous_route(None, false), None);
         // Nothing remembered but a VPN profile exists: restore VPN.
-        assert_eq!(
-            restorable_previous_route(None, true, no_alt),
-            Some(RoutePref::Vpn)
-        );
+        assert_eq!(restorable_previous_route(None, true), Some(RoutePref::Vpn));
         // A remembered Direct is not a previous route.
         assert_eq!(
-            restorable_previous_route(Some(&RoutePref::Direct), false, no_alt),
+            restorable_previous_route(Some(&RoutePref::Direct), false),
             None
         );
         // Remembered VPN without any profile left is dangling.
         assert_eq!(
-            restorable_previous_route(Some(&RoutePref::Vpn), false, no_alt),
+            restorable_previous_route(Some(&RoutePref::Vpn), false),
             None
         );
         assert_eq!(
-            restorable_previous_route(Some(&RoutePref::Vpn), true, no_alt),
+            restorable_previous_route(Some(&RoutePref::Vpn), true),
             Some(RoutePref::Vpn)
         );
         // Manual previous restores exactly (host trimmed), no VPN
         // profile needed.
         assert_eq!(
-            restorable_previous_route(
-                Some(&manual("socks5", " proxy.example ", 1080)),
-                false,
-                no_alt
-            ),
+            restorable_previous_route(Some(&manual("socks5", " proxy.example ", 1080)), false),
             Some(manual("socks5", "proxy.example", 1080))
         );
         // Crafted manual previous (unknown type / scheme host /
@@ -613,54 +566,13 @@ mod tests {
             manual("socks5", "proxy.example", 0),
             manual("socks5", "", 1080),
         ] {
-            assert_eq!(sanitized_previous_route(Some(&bad), true, no_alt), None);
+            assert_eq!(sanitized_previous_route(Some(&bad), true), None);
             assert_eq!(
-                restorable_previous_route(Some(&bad), true, no_alt),
+                restorable_previous_route(Some(&bad), true),
                 Some(RoutePref::Vpn)
             );
-            assert_eq!(restorable_previous_route(Some(&bad), false, no_alt), None);
+            assert_eq!(restorable_previous_route(Some(&bad), false), None);
         }
-    }
-
-    #[test]
-    fn previous_alt_route_must_still_exist_with_matching_kind() {
-        let kinds = |id: &str| match id {
-            "x1" => Some("vless"),
-            "s1" => Some("ssh"),
-            _ => None,
-        };
-        let xray = RoutePref::Xray {
-            profile_id: "x1".to_string(),
-        };
-        let ssh = RoutePref::Ssh {
-            profile_id: "s1".to_string(),
-        };
-        assert_eq!(
-            restorable_previous_route(Some(&xray), false, kinds),
-            Some(xray)
-        );
-        assert_eq!(
-            restorable_previous_route(Some(&ssh), false, kinds),
-            Some(ssh)
-        );
-        // Deleted profile: dangling, falls back to VPN if present.
-        let gone = RoutePref::Xray {
-            profile_id: "gone".to_string(),
-        };
-        assert_eq!(restorable_previous_route(Some(&gone), false, kinds), None);
-        assert_eq!(
-            restorable_previous_route(Some(&gone), true, kinds),
-            Some(RoutePref::Vpn)
-        );
-        // Kind mismatch (SSH route at a VLESS profile and back).
-        let wrong = RoutePref::Ssh {
-            profile_id: "x1".to_string(),
-        };
-        assert_eq!(restorable_previous_route(Some(&wrong), false, kinds), None);
-        let wrong = RoutePref::Xray {
-            profile_id: "s1".to_string(),
-        };
-        assert_eq!(restorable_previous_route(Some(&wrong), false, kinds), None);
     }
 
     // Regression (verifier C1): a stale Direct apply must never

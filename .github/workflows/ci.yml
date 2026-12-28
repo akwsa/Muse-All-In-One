@@ -31,12 +31,13 @@ jobs:
       - name: Node regression tests
         run: for f in tests/*.test.mjs; do echo "== $f"; node "$f"; done
       - run: node scripts/fetch-wireproxy.mjs
-      - run: node scripts/fetch-xray.mjs
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
+  # Installer semua platform makan banyak menit, jadi hanya dirakit lewat tombol manual.
   build:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -77,7 +78,6 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: node scripts/fetch-wireproxy.mjs ${{ matrix.target }}
-      - run: node scripts/fetch-xray.mjs ${{ matrix.target }}
       - name: Build installers
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
       - name: Upload installers

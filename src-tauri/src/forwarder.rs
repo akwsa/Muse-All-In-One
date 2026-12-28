@@ -96,8 +96,6 @@ struct Inner {
     /// The one loopback port dialed locally in non-Blocked modes
     /// (the leak-test server; see module docs). None until set.
     allowed_loopback_port: Mutex<Option<u16>>,
-    /// Epoch seconds of the last accepted connection (idle/auto-lock).
-    last_activity: AtomicU64,
     /// Live sockets per connection so a mode switch can abort them all.
     connections: Mutex<HashMap<u64, Vec<TcpStream>>>,
     next_id: AtomicU64,
@@ -114,12 +112,11 @@ impl Forwarder {
     /// Starts in `Blocked` mode: nothing flows until a route is verified.
     pub fn start() -> Result<Arc<Forwarder>, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("Could not start the local route forwarder: {e}"))?;
+            .map_err(|e| format!("Penerus jaringan lokal tidak bisa dijalankan: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let inner = Arc::new(Inner {
             mode: Mutex::new((Upstream::Blocked, 0)),
             allowed_loopback_port: Mutex::new(None),
-            last_activity: AtomicU64::new(0),
             connections: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         });
@@ -160,10 +157,6 @@ impl Forwarder {
             inner,
             shutdown,
         }))
-    }
-
-    pub fn last_activity_epoch(&self) -> u64 {
-        self.inner.last_activity.load(Ordering::SeqCst)
     }
 
     pub fn proxy_url(&self) -> String {
@@ -231,13 +224,6 @@ fn unregister(inner: &Inner, id: u64) {
 }
 
 fn handle_connection(mut client: TcpStream, inner: Arc<Inner>, id: u64, generation: u64) {
-    inner.last_activity.store(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-        Ordering::SeqCst,
-    );
     let result = serve(&mut client, &inner, id, generation);
     let _ = client.shutdown(Shutdown::Both);
     unregister(&inner, id);

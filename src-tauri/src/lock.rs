@@ -13,7 +13,7 @@
 pub fn hash_password(password: &str) -> Result<String, String> {
     use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
     if password.chars().count() < 6 {
-        return Err("Use at least 6 characters for the app lock.".to_string());
+        return Err("Password kunci paling sedikit 6 huruf atau angka.".to_string());
     }
     let salt = SaltString::generate(&mut OsRng);
     argon2::Argon2::default()

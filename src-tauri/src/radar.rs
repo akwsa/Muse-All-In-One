@@ -415,6 +415,12 @@ pub fn init_script() -> &'static str {
     return null;
   }
 
+  // In order and confirmed, see outbox.rs.
+  function signal(path) {
+    if (window.__museDeckSignal) window.__museDeckSignal(path);
+    else location.assign(path);
+  }
+
   function send(token) {
     if (token === lastSent) return;
     lastSent = token;
@@ -422,7 +428,7 @@ pub fn init_script() -> &'static str {
       lastHeartbeat = Date.now();
       mutationAtHeartbeat = lastMutation;
     }
-    location.assign('/__muse-deck-agent/' + token);
+    signal('/__muse-deck-agent/' + token);
   }
 
   var lastUsage = null;
@@ -641,7 +647,7 @@ pub fn init_script() -> &'static str {
     if (token === lastUsage && now - lastUsageSentAt < 30000) return false;
     lastUsage = token;
     lastUsageSentAt = now;
-    location.assign('/__muse-deck-agent/' + token);
+    signal('/__muse-deck-agent/' + token);
     return true;
   }
 
@@ -677,7 +683,7 @@ pub fn init_script() -> &'static str {
           lastHeartbeat = now;
           var changed = lastMutation > mutationAtHeartbeat;
           mutationAtHeartbeat = lastMutation;
-          location.assign('/__muse-deck-agent/' +
+          signal('/__muse-deck-agent/' +
             (changed ? 'working' : 'working-quiet'));
         }
       }

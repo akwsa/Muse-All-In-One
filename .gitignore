@@ -27,3 +27,7 @@ __pycache__/
 *.dmg
 *.AppImage
 SHA256SUMS.txt
+
+# Tangkapan layar aplikasi lain, hanya acuan desain di komputer sendiri
+Docs/ui/OPENBOT.png
+Docs/ui/OPENMUSEBOT.png

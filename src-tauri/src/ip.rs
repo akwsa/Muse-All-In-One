@@ -48,10 +48,9 @@ fn probe_with_timeouts(
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(connect_secs))
         .timeout_read(Duration::from_secs(read_secs))
-        .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)");
+        .user_agent("Mozilla/5.0");
     if let Some(url) = proxy_url {
-        let proxy =
-            ureq::Proxy::new(url).map_err(|e| format!("Proxy address is not valid: {e}"))?;
+        let proxy = ureq::Proxy::new(url).map_err(|e| format!("Alamat proxy tidak sah: {e}"))?;
         builder = builder.proxy(proxy);
     }
     let agent = builder.build();
@@ -67,15 +66,14 @@ fn probe_with_timeouts(
                     if ip.parse::<IpAddr>().is_ok() {
                         return Ok(ip);
                     }
-                    last_error =
-                        format!("{endpoint} returned something that is not an IP address.");
+                    last_error = format!("{endpoint} tidak menjawab dengan alamat IP");
                 }
                 Err(e) => last_error = e.to_string(),
             },
             Err(e) => last_error = e.to_string(),
         }
     }
-    Err(format!("Could not check the public IP ({last_error})."))
+    Err(format!("IP publik tidak bisa diperiksa ({last_error})."))
 }
 
 fn read_capped(response: ureq::Response, cap: u64) -> Result<String, String> {
@@ -98,7 +96,7 @@ pub fn probe_location(proxy_url: &str, ip: &str) -> Option<String> {
         .timeout_connect(Duration::from_secs(4))
         .timeout_read(Duration::from_secs(5))
         .proxy(proxy)
-        .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)")
+        .user_agent("Mozilla/5.0")
         .build();
     let body = read_capped(
         agent.get(&format!("https://ipwho.is/{ip}")).call().ok()?,

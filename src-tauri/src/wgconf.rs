@@ -119,7 +119,7 @@ fn parse_cidr_list(value: &str, field: &str) -> Result<Vec<String>, WgConfError>
         .filter(|x| !x.is_empty())
         .collect();
     if items.is_empty() {
-        return err(format!("{field} is empty."));
+        return err(format!("{field} kosong."));
     }
     let mut normalized = Vec::with_capacity(items.len());
     for item in &items {
@@ -131,20 +131,18 @@ fn parse_cidr_list(value: &str, field: &str) -> Result<Vec<String>, WgConfError>
             None => (item.as_str(), None),
         };
         let Ok(ip) = addr.parse::<IpAddr>() else {
-            return err(format!(
-                "{field} \"{item}\" is not a valid IP/CIDR address."
-            ));
+            return err(format!("{field} \"{item}\" bukan alamat IP yang sah."));
         };
         let max = if ip.is_ipv6() { 128 } else { 32 };
         let prefix = match prefix_text {
             Some(text) => {
                 let Ok(prefix) = text.parse::<u32>() else {
-                    return err(format!("{field} \"{item}\" has a non-numeric prefix."));
+                    return err(format!(
+                        "{field} \"{item}\": angka setelah garis miring tidak sah."
+                    ));
                 };
                 if prefix > max {
-                    return err(format!(
-                        "{field} \"{item}\" is not a valid IP/CIDR address."
-                    ));
+                    return err(format!("{field} \"{item}\" bukan alamat IP yang sah."));
                 }
                 prefix
             }
@@ -159,31 +157,31 @@ pub fn parse_endpoint(value: &str) -> Result<Endpoint, WgConfError> {
     let v = value.trim();
     let (host, port_str) = if let Some(rest) = v.strip_prefix('[') {
         let Some(close) = rest.find(']') else {
-            return err("IPv6 endpoint must look like [address]:port.");
+            return err("Endpoint IPv6 harus berbentuk [alamat]:port.");
         };
         let host = &rest[..close];
         let Some(port) = rest[close + 1..].strip_prefix(':') else {
-            return err("IPv6 endpoint must look like [address]:port.");
+            return err("Endpoint IPv6 harus berbentuk [alamat]:port.");
         };
         if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return err("The IPv6 address in Endpoint is not valid.");
+            return err("Alamat IPv6 di Endpoint tidak sah.");
         }
         (host.to_string(), port.to_string())
     } else {
         let Some(idx) = v.rfind(':') else {
-            return err("Endpoint must look like host:port (example: au-syd.example.com:443).");
+            return err("Endpoint harus berbentuk alamat:port (contoh: sg.example.com:51820).");
         };
         let host = &v[..idx];
         if host.parse::<std::net::Ipv4Addr>().is_err() && !is_hostname(host) {
-            return err(format!("Endpoint host \"{host}\" is not valid."));
+            return err(format!("Alamat Endpoint \"{host}\" tidak sah."));
         }
         (host.to_string(), v[idx + 1..].to_string())
     };
     let Ok(port) = port_str.parse::<u32>() else {
-        return err("Endpoint port is not a number.");
+        return err("Port di Endpoint bukan angka.");
     };
     if !(1..=65535).contains(&port) {
-        return err("Endpoint port is outside 1-65535.");
+        return err("Port di Endpoint harus antara 1 dan 65535.");
     }
     Ok(Endpoint {
         host,
@@ -196,10 +194,10 @@ pub fn parse_endpoint(value: &str) -> Result<Endpoint, WgConfError> {
 /// private key and must never be sent to the frontend.
 pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     if text.trim().is_empty() {
-        return err("The config file is empty.");
+        return err("Berkas .conf ini kosong.");
     }
     if text.len() > 64 * 1024 {
-        return err("The config file is too large (max 64 KB).");
+        return err("Berkas ini terlalu besar untuk profil WireGuard (paling banyak 64 KB).");
     }
 
     let mut interfaces: Vec<BTreeMap<String, String>> = Vec::new();
@@ -236,7 +234,7 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
                 }
                 _ => {
                     return err(format!(
-                        "Section [{}] is not recognized. A WireGuard config only has [Interface] and [Peer].",
+                        "Bagian [{}] tidak dikenali. Profil WireGuard hanya berisi [Interface] dan [Peer].",
                         &raw[1..raw.len() - 1]
                     ));
                 }
@@ -245,13 +243,13 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
         }
         let Some(eq) = raw.find('=') else {
             return err(format!(
-                "Line {} is not a \"Key = value\" line inside [Interface]/[Peer].",
+                "Baris {} tidak terbaca. Isinya harus berbentuk \"Nama = nilai\" di bawah [Interface] atau [Peer].",
                 i + 1
             ));
         };
         let Some(section) = current.as_deref_mut() else {
             return err(format!(
-                "Line {} is not a \"Key = value\" line inside [Interface]/[Peer].",
+                "Baris {} tidak terbaca. Isinya harus berbentuk \"Nama = nilai\" di bawah [Interface] atau [Peer].",
                 i + 1
             ));
         };
@@ -259,20 +257,20 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
         let value = raw[eq + 1..].trim().to_string();
         if DANGEROUS_KEYS.contains(&key.as_str()) {
             return err(format!(
-                "\"{key}\" is rejected for safety (script/routing commands must not be embedded in a config)."
+                "\"{key}\" ditolak demi keamanan, karena profil VPN tidak boleh membawa perintah."
             ));
         }
         if section.contains_key(&key) {
-            return err(format!("Key \"{key}\" appears twice in one section."));
+            return err(format!("\"{key}\" tertulis dua kali di satu bagian."));
         }
         section.insert(key, value);
     }
 
     if interfaces.len() != 1 {
-        return err("The config must have exactly one [Interface] section.");
+        return err("Berkas ini harus punya tepat satu bagian [Interface]. Pastikan ini berkas .conf WireGuard.");
     }
     if peers.len() != 1 {
-        return err("The config must have exactly one [Peer] section (one location per profile).");
+        return err("Berkas ini harus punya tepat satu bagian [Peer] (satu lokasi per profil).");
     }
     let iface = &interfaces[0];
     let peer = &peers[0];
@@ -280,26 +278,26 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     for k in iface.keys() {
         if !INTERFACE_KEYS.contains(&k.as_str()) {
             return err(format!(
-                "Key \"{k}\" in [Interface] is not recognized and is rejected."
+                "\"{k}\" di [Interface] tidak dikenali, jadi berkas ini ditolak."
             ));
         }
     }
     for k in peer.keys() {
         if !PEER_KEYS.contains(&k.as_str()) {
             return err(format!(
-                "Key \"{k}\" in [Peer] is not recognized and is rejected."
+                "\"{k}\" di [Peer] tidak dikenali, jadi berkas ini ditolak."
             ));
         }
     }
 
     let Some(private_key) = iface.get("privatekey") else {
-        return err("[Interface] has no PrivateKey.");
+        return err("PrivateKey tidak ada di [Interface].");
     };
     if !is_valid_key(private_key) {
-        return err("PrivateKey is not valid (must be 44-character base64, 32 bytes). Make sure the .conf file is complete and unmodified.");
+        return err("PrivateKey tidak sah. Pastikan berkas .conf lengkap dan tidak diubah.");
     }
     let Some(address_raw) = iface.get("address") else {
-        return err("[Interface] has no Address.");
+        return err("Address tidak ada di [Interface].");
     };
     let address = parse_cidr_list(address_raw, "Address")?;
 
@@ -311,7 +309,7 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
             .filter(|x| !x.is_empty())
         {
             if d.parse::<IpAddr>().is_err() && !is_hostname(d) {
-                return err(format!("DNS \"{d}\" is not valid."));
+                return err(format!("DNS \"{d}\" tidak sah."));
             }
             dns.push(d.to_string());
         }
@@ -321,29 +319,29 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     if let Some(mtu_raw) = iface.get("mtu") {
         match mtu_raw.parse::<u32>() {
             Ok(v) if (576..=9000).contains(&v) => mtu = Some(v as u16),
-            _ => return err("MTU must be a number between 576 and 9000."),
+            _ => return err("MTU harus angka antara 576 dan 9000."),
         }
     }
 
     let Some(public_key) = peer.get("publickey") else {
-        return err("[Peer] has no PublicKey.");
+        return err("PublicKey tidak ada di [Peer].");
     };
     if !is_valid_key(public_key) {
-        return err("PublicKey is not valid (must be 44-character base64, 32 bytes).");
+        return err("PublicKey tidak sah. Pastikan berkas .conf lengkap dan tidak diubah.");
     }
     let mut preshared_key = None;
     if let Some(psk) = peer.get("presharedkey") {
         if !is_valid_key(psk) {
-            return err("PresharedKey is not valid (must be 44-character base64, 32 bytes).");
+            return err("PresharedKey tidak sah. Pastikan berkas .conf lengkap dan tidak diubah.");
         }
         preshared_key = Some(psk.trim().to_string());
     }
     let Some(endpoint_raw) = peer.get("endpoint") else {
-        return err("[Peer] has no Endpoint (the VPN server address).");
+        return err("Endpoint (alamat server VPN) tidak ada di [Peer].");
     };
     let endpoint = parse_endpoint(endpoint_raw)?;
     let Some(allowed_raw) = peer.get("allowedips") else {
-        return err("[Peer] has no AllowedIPs.");
+        return err("AllowedIPs tidak ada di [Peer].");
     };
     let allowed_ips = parse_cidr_list(allowed_raw, "AllowedIPs")?;
 
@@ -351,7 +349,7 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     if let Some(ka) = peer.get("persistentkeepalive") {
         match ka.parse::<u32>() {
             Ok(v) if v <= 65535 => persistent_keepalive = v as u16,
-            _ => return err("PersistentKeepalive must be a number between 0 and 65535."),
+            _ => return err("PersistentKeepalive harus angka antara 0 dan 65535."),
         }
     }
 
@@ -384,20 +382,34 @@ pub fn summarize(parsed: &WgConf) -> ConfSummary {
     }
 }
 
+/// Used through the tunnel when a profile names no DNS server.
+const DEFAULT_DNS: &str = "1.1.1.1";
+
 /// Generate a wireproxy config: userspace WireGuard exposed as a SOCKS5
 /// proxy bound to localhost only. `CheckAlive` feeds wireproxy's `/readyz`
 /// health endpoint.
 pub fn build_wireproxy_conf(parsed: &WgConf, socks_port: u16) -> Result<String, WgConfError> {
     if socks_port == 0 {
-        return err("Local SOCKS5 port is not valid.");
+        return err("Port lokal untuk mesin VPN tidak sah.");
     }
     let mut lines: Vec<String> = Vec::new();
     lines.push("[Interface]".into());
     lines.push(format!("Address = {}", parsed.interface.address.join(", ")));
     lines.push(format!("PrivateKey = {}", parsed.interface.private_key));
-    if !parsed.interface.dns.is_empty() {
-        lines.push(format!("DNS = {}", parsed.interface.dns.join(", ")));
+    // Always give the engine a resolver inside the tunnel. Without
+    // one it asks the system's DNS, which tells the real internet
+    // provider every site name. Names here are search domains.
+    let mut dns: Vec<&str> = parsed
+        .interface
+        .dns
+        .iter()
+        .map(String::as_str)
+        .filter(|d| d.parse::<IpAddr>().is_ok())
+        .collect();
+    if dns.is_empty() {
+        dns.push(DEFAULT_DNS);
     }
+    lines.push(format!("DNS = {}", dns.join(", ")));
     if let Some(mtu) = parsed.interface.mtu {
         lines.push(format!("MTU = {mtu}"));
     }
@@ -560,7 +572,7 @@ mod tests {
         ] {
             let text = conf(key, "", "example.com:51820");
             let e = parse_wireguard_conf(&text).unwrap_err();
-            assert!(e.0.contains("rejected for safety"), "{key}: {e}");
+            assert!(e.0.contains("demi keamanan"), "{key}: {e}");
         }
     }
 
@@ -619,6 +631,19 @@ mod tests {
         // an idle tunnel must keep its NAT mapping/handshake fresh.
         assert!(out.contains("PersistentKeepalive = 25"));
         assert!(build_wireproxy_conf(&parsed, 0).is_err());
+    }
+
+    #[test]
+    fn dns_always_goes_through_the_tunnel() {
+        for (line, wanted) in [
+            ("", "DNS = 1.1.1.1\n"),
+            ("DNS = corp.example", "DNS = 1.1.1.1\n"),
+            ("DNS = 10.2.0.1, corp.example", "DNS = 10.2.0.1\n"),
+        ] {
+            let parsed = parse_wireguard_conf(&conf(line, "", "example.com:443")).unwrap();
+            let out = build_wireproxy_conf(&parsed, 25344).unwrap();
+            assert!(out.contains(wanted), "{line}: {out}");
+        }
     }
 
     #[test]

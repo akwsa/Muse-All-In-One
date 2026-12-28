@@ -1,11 +1,11 @@
-; Muse Deck NSIS installer hooks.
+; Muse-All-In-One NSIS installer hooks.
 ;
 ; Upgrading over a running copy used to fail with the raw NSIS dialog
-; "Error opening file for writing: ...\Muse Deck\wireproxy.exe
+; "Error opening file for writing: ...\Muse-All-In-One\wireproxy.exe
 ; Abort / Retry / Ignore" because the app (or its wireproxy sidecar,
 ; or the tray icon keeping the app alive) still held the files open.
 ; Non-technical users should never have to decode that. These hooks
-; close Muse Deck first — politely, then forcibly — but only
+; close Muse-All-In-One first — politely, then forcibly — but only
 ; processes whose executable lives inside the install folder, so a
 ; wireproxy belonging to some other app is never touched. If closing
 ; still fails, the user gets one plain-language Retry/Cancel prompt
@@ -19,15 +19,15 @@
 ; in the PowerShell source.
 
 !macro MUSE_DECK_CLOSE_RUNNING
-  DetailPrint "Closing Muse Deck if it is running..."
+  DetailPrint "Closing Muse-All-In-One if it is running..."
   InitPluginsDir
-  FileOpen $0 "$PLUGINSDIR\close-muse-deck.ps1" w
+  FileOpen $0 "$PLUGINSDIR\close-muse-all-in-one.ps1" w
   FileWrite $0 "$$dirs = @($$env:MUSE_DECK_INSTALL_DIRS -split ';' | Where-Object { $$_ } | ForEach-Object { [IO.Path]::GetFullPath($$_).TrimEnd('\') } | Select-Object -Unique)$\r$\n"
   FileWrite $0 "function Get-Targets {$\r$\n"
   FileWrite $0 "  $$found = @()$\r$\n"
   FileWrite $0 "  foreach ($$proc in Get-CimInstance Win32_Process) {$\r$\n"
   FileWrite $0 "    if (-not $$proc.ExecutablePath) { continue }$\r$\n"
-  FileWrite $0 "    if ($$proc.Name -ne 'muse-deck.exe' -and $$proc.Name -ne 'wireproxy.exe' -and $$proc.Name -ne 'xray.exe') { continue }$\r$\n"
+  FileWrite $0 "    if ($$proc.Name -ne 'muse-all-in-one.exe' -and $$proc.Name -ne 'wireproxy.exe') { continue }$\r$\n"
   FileWrite $0 "    $$path = [IO.Path]::GetFullPath($$proc.ExecutablePath)$\r$\n"
   FileWrite $0 "    foreach ($$dir in $$dirs) {$\r$\n"
   FileWrite $0 "      if ($$path.StartsWith($$dir + '\', [StringComparison]::OrdinalIgnoreCase)) { $$found += $$proc; break }$\r$\n"
@@ -47,7 +47,7 @@
   FileWrite $0 "  $$targets = Get-Targets$\r$\n"
   FileWrite $0 "  if (-not $$targets) { exit 0 }$\r$\n"
   FileWrite $0 "  foreach ($$proc in $$targets) {$\r$\n"
-  FileWrite $0 "    if ($$proc.Name -eq 'muse-deck.exe') {$\r$\n"
+  FileWrite $0 "    if ($$proc.Name -eq 'muse-all-in-one.exe') {$\r$\n"
   FileWrite $0 "      try {$\r$\n"
   FileWrite $0 "        $$p = Get-Process -Id $$proc.ProcessId -ErrorAction Stop$\r$\n"
   FileWrite $0 "        if ($$p.MainWindowHandle -ne 0) { [void]$$p.CloseMainWindow() }$\r$\n"
@@ -65,18 +65,18 @@
   ; The chosen install folder plus the default per-user location, in
   ; case an older copy is running from the default folder while the
   ; user installs this one somewhere else.
-  System::Call 'kernel32::SetEnvironmentVariable(t "MUSE_DECK_INSTALL_DIRS", t "$INSTDIR;$LOCALAPPDATA\Muse Deck")i'
+  System::Call 'kernel32::SetEnvironmentVariable(t "MUSE_DECK_INSTALL_DIRS", t "$INSTDIR;$LOCALAPPDATA\Muse-All-In-One")i'
   muse_deck_close_retry:
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\close-muse-deck.ps1"'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\close-muse-all-in-one.ps1"'
     Pop $1
     Pop $2
     StrCmp $1 "0" muse_deck_close_done
     IfSilent muse_deck_close_silent
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Muse Deck is still running.$\r$\n$\r$\nClose Muse Deck (including its tray icon), then click Retry." IDRETRY muse_deck_close_retry
-    Abort "Setup was cancelled because Muse Deck is still running."
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Muse-All-In-One is still running.$\r$\n$\r$\nClose Muse-All-In-One (including its tray icon), then click Retry." IDRETRY muse_deck_close_retry
+    Abort "Setup was cancelled because Muse-All-In-One is still running."
   muse_deck_close_silent:
-    DetailPrint "Muse Deck is still running and could not be closed."
-    Abort "Muse Deck is still running. Close Muse Deck, then run setup again."
+    DetailPrint "Muse-All-In-One is still running and could not be closed."
+    Abort "Muse-All-In-One is still running. Close Muse-All-In-One, then run setup again."
   muse_deck_close_done:
 !macroend
 

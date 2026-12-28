@@ -12,7 +12,12 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const BACKUP_MAGIC: &str = "muse-deck-backup";
+/// The user cannot repair such a file, so one message covers it all.
+const BAD: &str = "Isi cadangan ini rusak atau tidak dikenali. Tidak ada yang berubah.";
+/// 10,000 accounts with full remembered cards still fit.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+pub const BACKUP_MAGIC: &str = "muse-all-in-one-backup";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,7 +52,7 @@ fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32], String> {
 
 pub fn encrypt_backup(payload: &BackupPayload, password: &str) -> Result<String, String> {
     if password.chars().count() < 8 {
-        return Err("Choose a backup password of at least 8 characters.".to_string());
+        return Err("Password cadangan paling sedikit 8 huruf atau angka.".to_string());
     }
     use aes_gcm::aead::{Aead, KeyInit};
     let plaintext = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
@@ -59,7 +64,7 @@ pub fn encrypt_backup(payload: &BackupPayload, password: &str) -> Result<String,
     let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
     let ciphertext = cipher
         .encrypt(aes_gcm::Nonce::from_slice(&nonce), plaintext.as_ref())
-        .map_err(|_| "Backup encryption failed.".to_string())?;
+        .map_err(|_| "Cadangan gagal dikunci. Coba lagi.".to_string())?;
     let b64 = base64::engine::general_purpose::STANDARD;
     let file = BackupFile {
         magic: BACKUP_MAGIC.to_string(),
@@ -85,14 +90,10 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     use crate::route::RoutePref;
     use std::collections::HashSet;
     let state = &mut payload.state;
-    if state.accounts.len() > 100
-        || state.profiles.len() > 200
-        || state.alt_profiles.len() > 200
-        || payload.vault_entries.len() > 500
-    {
-        return Err(
-            "That backup contains an implausible number of items. Nothing was changed.".into(),
-        );
+    // The number of accounts has no limit: the size of the file does
+    // (MAX_BYTES). Profiles come one by one from the user.
+    if state.profiles.len() > 1000 {
+        return Err(BAD.into());
     }
     let mut ids: HashSet<&str> = HashSet::new();
     let mut profile_ids: HashSet<&str> = HashSet::new();
@@ -100,23 +101,15 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         if crate::store::safe_id_component(&account.id) != account.id
             || !ids.insert(account.id.as_str())
         {
-            return Err(
-                "That backup contains a duplicate or invalid account. Nothing was changed.".into(),
-            );
+            return Err(BAD.into());
         }
         // Two accounts with one profile_id share one browser
         // profile/session — the isolation the app exists for.
         if !profile_ids.insert(account.profile_id.as_str()) {
-            return Err(
-                "That backup contains accounts sharing one browser profile. Nothing was changed."
-                    .into(),
-            );
+            return Err(BAD.into());
         }
         if uuid::Uuid::parse_str(&account.profile_id).is_err() {
-            return Err(
-                "That backup contains an account with an invalid profile. Nothing was changed."
-                    .into(),
-            );
+            return Err(BAD.into());
         }
         // last_url is re-opened on wake; keep only muse.ai pages.
         // Sanitize rather than reject: backups exported by older
@@ -142,22 +135,7 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         if crate::store::safe_id_component(&profile.id) != profile.id
             || !vault_ids.insert(profile.id.as_str())
         {
-            return Err(
-                "That backup contains a duplicate or invalid VPN profile. Nothing was changed."
-                    .into(),
-            );
-        }
-    }
-    for profile in &state.alt_profiles {
-        if crate::store::safe_id_component(&profile.id) != profile.id
-            || !vault_ids.insert(profile.id.as_str())
-            || !matches!(profile.kind.as_str(), "vless" | "vmess" | "ssh")
-            || profile.port == 0
-        {
-            return Err(
-                "That backup contains a duplicate or invalid route profile. Nothing was changed."
-                    .into(),
-            );
+            return Err(BAD.into());
         }
     }
     // Active/selected must point at something real, or the imported
@@ -180,81 +158,36 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     if !matches!(state.auto_lock_minutes, 0 | 1 | 5 | 15 | 30 | 60) {
         state.auto_lock_minutes = 0;
     }
-    match &state.route {
-        RoutePref::Manual {
-            proxy_type,
-            host,
-            port,
-            ..
-        } => {
-            let host_ok = !host.is_empty()
-                && host.len() <= 253
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
-            // An unknown type used to fall through to SOCKS5 at
-            // apply time; a backup claiming "https" must not
-            // silently become a different protocol.
-            if !host_ok || *port == 0 || !matches!(proxy_type.as_str(), "socks5" | "http") {
-                return Err(
-                    "That backup contains an invalid manual proxy route. Nothing was changed."
-                        .into(),
-                );
-            }
+    if let RoutePref::Manual {
+        proxy_type,
+        host,
+        port,
+        ..
+    } = &state.route
+    {
+        let host_ok = !host.is_empty()
+            && host.len() <= 253
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
+        // An unknown type used to fall through to SOCKS5 at
+        // apply time; a backup claiming "https" must not
+        // silently become a different protocol.
+        if !host_ok || *port == 0 || !matches!(proxy_type.as_str(), "socks5" | "http") {
+            return Err(BAD.into());
         }
-        // The route kind must match the profile kind: an SSH route
-        // pointing at a VLESS profile (or vice versa) only failed
-        // later with a misleading "stored login is damaged".
-        RoutePref::Xray { profile_id }
-            if !state
-                .alt_profiles
-                .iter()
-                .any(|p| &p.id == profile_id && p.kind != "ssh") =>
-        {
-            return Err(
-                "That backup route points at a missing profile. Nothing was changed.".into(),
-            );
-        }
-        RoutePref::Ssh { profile_id }
-            if !state
-                .alt_profiles
-                .iter()
-                .any(|p| &p.id == profile_id && p.kind == "ssh") =>
-        {
-            return Err(
-                "That backup route points at a missing profile. Nothing was changed.".into(),
-            );
-        }
-        _ => {}
     }
-    // Vault entries: only known keys, and cookie entries must be
-    // valid muse.ai cookies (same guard as cookie import).
-    for (key, value) in &payload.vault_entries {
+    // Vault entries: only known keys.
+    for key in payload.vault_entries.keys() {
         if key == crate::store::MANUAL_PASSWORD_KEY || vault_ids.contains(key.as_str()) {
             continue;
         }
-        if let Some(account_id) = key.strip_prefix("cookie:") {
-            if !state.accounts.iter().any(|a| a.id == account_id) {
-                return Err(
-                    "That backup contains a cookie for an unknown account. Nothing was changed."
-                        .into(),
-                );
-            }
-            let cookies: Vec<crate::cookie::StoredCookie> =
-                serde_json::from_str(value).map_err(|_| {
-                    "That backup contains a damaged stored cookie. Nothing was changed.".to_string()
-                })?;
-            crate::cookie::validate_stored(&cookies).map_err(|_| {
-                "That backup contains an invalid stored cookie. Nothing was changed.".to_string()
-            })?;
-            continue;
-        }
-        return Err("That backup contains an unknown stored item. Nothing was changed.".into());
+        return Err(BAD.into());
     }
     // The remembered previous route (for turning no-VPN mode off)
     // is soft state: a dangling or crafted entry is dropped, not
     // restored and not a reason to reject the whole backup. A
-    // valid manual/Xray/SSH/VPN memory rides along so the toggle
+    // valid manual/VPN memory rides along so the toggle
     // restores the same route on the importing machine.
     state.sanitize_previous_route();
     // Soft settings: sanitize instead of trusting.
@@ -271,12 +204,6 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     // strings into the shell. Account ids may legitimately point
     // at accounts deleted before the backup was made.
     state.sanitize_activity();
-    if !matches!(
-        state.hotkey.as_str(),
-        "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off"
-    ) {
-        state.hotkey = "ctrl+alt+v".to_string();
-    }
     if !matches!(state.ui_language.as_deref(), None | Some("en") | Some("id")) {
         state.ui_language = None;
     }
@@ -331,33 +258,94 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
 pub fn decrypt_backup(text: &str, password: &str) -> Result<BackupPayload, String> {
     use aes_gcm::aead::{Aead, KeyInit};
     let file: BackupFile = serde_json::from_str(text)
-        .map_err(|_| "That file is not a Muse Deck backup.".to_string())?;
+        .map_err(|_| "Berkas itu bukan cadangan Muse-All-In-One.".to_string())?;
     if file.magic != BACKUP_MAGIC || file.version != 1 || file.kdf != "argon2id" {
         return Err(
-            "That file is not a Muse Deck backup (or is from a newer version).".to_string(),
+            "Berkas itu bukan cadangan Muse-All-In-One, atau dibuat versi yang lebih baru."
+                .to_string(),
         );
     }
     let b64 = base64::engine::general_purpose::STANDARD;
     let salt = b64
         .decode(&file.salt)
-        .map_err(|_| "Backup file is corrupt.".to_string())?;
+        .map_err(|_| "Berkas cadangan ini rusak.".to_string())?;
     let nonce = b64
         .decode(&file.nonce)
-        .map_err(|_| "Backup file is corrupt.".to_string())?;
+        .map_err(|_| "Berkas cadangan ini rusak.".to_string())?;
     let ciphertext = b64
         .decode(&file.ciphertext)
-        .map_err(|_| "Backup file is corrupt.".to_string())?;
+        .map_err(|_| "Berkas cadangan ini rusak.".to_string())?;
     if nonce.len() != 12 || salt.len() < 8 {
-        return Err("Backup file is corrupt.".to_string());
+        return Err("Berkas cadangan ini rusak.".to_string());
     }
     let key = derive_key(password, &salt)?;
     let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
     let plaintext = cipher
         .decrypt(aes_gcm::Nonce::from_slice(&nonce), ciphertext.as_ref())
         .map_err(|_| {
-            "Could not open this backup. The password is wrong or the file is damaged.".to_string()
+            "Cadangan tidak bisa dibuka. Password salah atau berkasnya rusak.".to_string()
         })?;
-    serde_json::from_slice(&plaintext).map_err(|_| "Backup contents are corrupt.".to_string())
+    serde_json::from_slice(&plaintext).map_err(|_| "Berkas cadangan ini rusak.".to_string())
+}
+
+/// Read, unlock and check a backup file. Touches no live data.
+pub fn open(path: &str, password: &str) -> Result<BackupPayload, String> {
+    let text = crate::read_text_capped(path, MAX_BYTES)
+        .map_err(|e| format!("Berkas itu tidak bisa dibaca: {e}"))?
+        .ok_or("Berkas itu terlalu besar untuk sebuah cadangan.")?;
+    let mut payload = decrypt_backup(&text, password)?;
+    validate_payload(&mut payload)?;
+    for profile in &payload.state.profiles {
+        // A profile whose secret could not be read at export time is
+        // restored without it: the app then asks for its .conf again.
+        if let Some(conf) = payload.vault_entries.get(&profile.id) {
+            crate::wgconf::parse_wireguard_conf(conf).map_err(|_| {
+                format!(
+                    "Profil VPN \u{201c}{}\u{201d} di cadangan ini rusak. Tidak ada yang berubah.",
+                    profile.name
+                )
+            })?;
+        }
+    }
+    Ok(payload)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportReport {
+    pub path: String,
+    /// VPN secrets that could not be read and are missing in the file.
+    pub skipped_secrets: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSummary {
+    pub accounts: usize,
+    pub profiles: usize,
+    pub projects: usize,
+    /// Accounts here that the backup does not have. Restoring deletes
+    /// them with their sign-in.
+    pub removed_accounts: Vec<String>,
+}
+
+pub fn summary(payload: &BackupPayload, current: &[crate::store::Account]) -> BackupSummary {
+    let kept: std::collections::HashSet<&str> = payload
+        .state
+        .accounts
+        .iter()
+        .map(|a| a.id.as_str())
+        .collect();
+    BackupSummary {
+        accounts: payload.state.accounts.len(),
+        profiles: payload.state.profiles.len(),
+        projects: payload.state.projects.len(),
+        removed_accounts: current
+            .iter()
+            .filter(|a| !kept.contains(a.id.as_str()))
+            .map(|a| a.name.clone())
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +369,8 @@ mod tests {
             folder_id: None,
             weekly_used_pct: None,
             additional_millions: None,
+            usage_seen_at: None,
+            color_index: None,
         });
         state.profiles.push(VpnProfileMeta {
             id: "p1".into(),
@@ -418,26 +408,10 @@ mod tests {
         let mut bad = payload();
         bad.state.accounts[0].id = "../../Documents".into();
         assert!(validate_payload(&mut bad).is_err());
-        // Duplicate profile id across vault namespace.
+        // Duplicate profile id.
         let mut bad = payload();
-        bad.state.alt_profiles.push(crate::store::AltProfileMeta {
-            id: "p1".into(),
-            name: "dup".into(),
-            kind: "vless".into(),
-            host: "example.com".into(),
-            port: 443,
-            summary: String::new(),
-            config_hash: None,
-            username: None,
-            host_key_fingerprint: None,
-        });
-        assert!(validate_payload(&mut bad).is_err());
-        // Foreign-domain cookie entry.
-        let mut bad = payload();
-        bad.vault_entries.insert(
-            "cookie:a1".into(),
-            r#"[{"name":"s","value":"x","domain":"google.com","path":"/"}]"#.into(),
-        );
+        let twin = bad.state.profiles[0].clone();
+        bad.state.profiles.push(twin);
         assert!(validate_payload(&mut bad).is_err());
         // Unknown vault key.
         let mut bad = payload();
@@ -447,7 +421,6 @@ mod tests {
         let mut soft = payload();
         soft.state.download_dir = Some("C:\\Startup".into());
         soft.state.zoom = 99.0;
-        soft.state.hotkey = "ctrl+alt+delete".into();
         soft.state
             .media_permissions
             .push(crate::media::MediaPermission {
@@ -459,7 +432,6 @@ mod tests {
         validate_payload(&mut soft).unwrap();
         assert!(soft.state.download_dir.is_none());
         assert_eq!(soft.state.zoom, 1.5);
-        assert_eq!(soft.state.hotkey, "ctrl+alt+v");
         assert!(soft.state.media_permissions.is_empty());
         // A media "allow" is per-machine consent: a backup must not
         // pre-grant the microphone on the importing machine. A
@@ -496,28 +468,11 @@ mod tests {
         };
         assert!(validate_payload(&mut bad).is_err());
         // Missing active/selected fall back to real entries and a
-        // bogus auto-lock interval resets. A route kind pointing at
-        // the wrong profile kind must reject the backup: silently
-        // landing on Direct would load pages on the real IP.
+        // bogus auto-lock interval resets.
         let mut soft = payload();
         soft.state.active_account_id = None;
         soft.state.selected_profile_id = None;
         soft.state.auto_lock_minutes = 7;
-        soft.state.alt_profiles.push(crate::store::AltProfileMeta {
-            id: "alt1".into(),
-            name: "ssh box".into(),
-            kind: "ssh".into(),
-            host: "example.com".into(),
-            port: 22,
-            summary: String::new(),
-            config_hash: None,
-            username: None,
-            host_key_fingerprint: None,
-        });
-        soft.state.route = crate::route::RoutePref::Xray {
-            profile_id: "alt1".into(),
-        };
-        assert!(validate_payload(&mut soft).is_err());
         soft.state.route = crate::route::RoutePref::Direct;
         validate_payload(&mut soft).unwrap();
         assert_eq!(soft.state.active_account_id.as_deref(), Some("a1"));
@@ -549,18 +504,6 @@ mod tests {
             back.state.restorable_previous_route(),
             Some(RoutePref::Manual { .. })
         ));
-        // Dangling alt memory (profile not in the backup): dropped,
-        // import still succeeds, VPN fallback remains available.
-        let mut dangling = payload();
-        dangling.state.previous_non_direct_route = Some(RoutePref::Xray {
-            profile_id: "gone".into(),
-        });
-        validate_payload(&mut dangling).unwrap();
-        assert_eq!(dangling.state.previous_non_direct_route, None);
-        assert_eq!(
-            dangling.state.restorable_previous_route(),
-            Some(RoutePref::Vpn)
-        );
         // Crafted manual memory (unknown proxy type): dropped the
         // same way, never silently turned into SOCKS5.
         let mut crafted = payload();
@@ -654,12 +597,35 @@ mod tests {
     fn wrong_password_and_corrupt_file_fail_cleanly() {
         let text = encrypt_backup(&payload(), "correct horse battery").unwrap();
         let err = decrypt_backup(&text, "wrong password").unwrap_err();
-        assert!(err.contains("password is wrong"));
+        assert!(err.contains("Password salah"));
         assert!(decrypt_backup("not json", "whatever123").is_err());
         assert!(decrypt_backup("{\"magic\":\"other\"}", "whatever123").is_err());
         // Tampered ciphertext must not decrypt.
         let tampered = text.replacen("ciphertext\": \"", "ciphertext\": \"AAAA", 1);
         assert!(decrypt_backup(&tampered, "correct horse battery").is_err());
         assert!(encrypt_backup(&payload(), "short").is_err());
+    }
+
+    #[test]
+    fn hundreds_of_accounts_restore_and_dropped_ones_are_named() {
+        let mut big = payload();
+        while big.state.accounts.len() < 750 {
+            big.state.push_new_account("Akun".into(), None);
+        }
+        let dir = std::env::temp_dir().join(format!("muse-backup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cadangan.json");
+        // A profile without its secret must not block the restore.
+        big.vault_entries.clear();
+        std::fs::write(&file, encrypt_backup(&big, "correct horse").unwrap()).unwrap();
+        let back = open(file.to_str().unwrap(), "correct horse").unwrap();
+        assert_eq!(back.state.accounts.len(), 750);
+
+        let mut here = payload().state;
+        here.push_new_account("Hanya di sini".into(), None);
+        let report = summary(&back, &here.accounts);
+        assert_eq!((report.accounts, report.profiles), (750, 1));
+        assert_eq!(report.removed_accounts, ["Hanya di sini"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

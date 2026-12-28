@@ -1,15 +1,8 @@
 name: Build Muse Deck Android
 
+# Muse-All-In-One hanya untuk Linux saat ini, jadi ini dijalankan manual saja.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "android/**"
-      - ".github/workflows/android.yml"
-  pull_request:
-    paths:
-      - "android/**"
-      - ".github/workflows/android.yml"
 
 jobs:
   android:

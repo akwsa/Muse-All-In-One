@@ -5,18 +5,9 @@ name: Android emulator smoke test
 # persistensi setelah force-stop. Screenshot tiap tahap jadi artifact.
 # Batas jujur: tunnel provider asli + login Google + HP fisik tidak
 # terbukti dari emulator.
+# Muse-All-In-One hanya untuk Linux saat ini, jadi ini dijalankan manual saja.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "android/**"
-      - "scripts/android_emulator_test.py"
-      - ".github/workflows/android-emulator.yml"
-  pull_request:
-    paths:
-      - "android/**"
-      - "scripts/android_emulator_test.py"
-      - ".github/workflows/android-emulator.yml"
 
 jobs:
   emulator:

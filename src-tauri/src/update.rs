@@ -9,6 +9,12 @@
 
 use serde::Serialize;
 
+/// Muse-All-In-One has no release channel of its own yet. The URLs
+/// below are Muse Deck's: installing from them would replace this app
+/// with a different one, so every check and install stops here.
+pub const UPDATES_ENABLED: bool = false;
+pub const DISABLED_MESSAGE: &str = "Updates are turned off in this version.";
+
 pub const RELEASES_URL: &str = "https://github.com/moccalatte/muse-deck/releases";
 const LATEST_API: &str = "https://api.github.com/repos/moccalatte/muse-deck/releases/latest";
 
@@ -93,7 +99,7 @@ pub fn check_for_update(current_version: &str) -> Result<Option<UpdateInfo>, Str
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(5))
         .timeout_read(std::time::Duration::from_secs(8))
-        .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)")
+        .user_agent("MuseAllInOne/0.1")
         .build();
     // Capped read like fetch_text: the release JSON is small and a
     // broken/hostile endpoint must not stream unbounded data.
@@ -183,7 +189,7 @@ fn fetch_text(url: &str) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(30))
-        .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)")
+        .user_agent("MuseAllInOne/0.1")
         .build();
     let response = agent
         .get(url)
@@ -206,7 +212,7 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(300))
-        .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)")
+        .user_agent("MuseAllInOne/0.1")
         .build();
     let response = agent
         .get(url)
@@ -438,6 +444,11 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_stay_off_while_urls_point_at_muse_deck() {
+        assert!(!UPDATES_ENABLED || !LATEST_API.contains("moccalatte/muse-deck"));
+    }
 
     #[test]
     fn version_comparison() {

@@ -156,7 +156,7 @@ pub fn start_server(forwarder_proxy_url: String) -> Result<u16, String> {
                     match crate::ip::probe_public_ip(Some(&proxy_url)) {
                         Ok(ip) => {
                             let location = crate::ip::probe_location(&proxy_url, &ip)
-                                .unwrap_or_else(|| "unknown".to_string());
+                                .unwrap_or_else(|| "Belum diketahui".to_string());
                             (
                                 "200 OK",
                                 "application/json",
@@ -193,107 +193,7 @@ pub fn start_server(forwarder_proxy_url: String) -> Result<u16, String> {
     Ok(port)
 }
 
-const PAGE_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Muse Deck leak test</title>
-<style>
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;padding:32px;background:#f5f5f7;color:#1d1d1f}
-.card{max-width:640px;margin:0 auto;background:#fff;border-radius:20px;padding:28px;box-shadow:0 8px 32px rgba(0,0,0,.08)}
-h1{font-size:24px;margin:0 0 4px} .sub{color:rgba(0,0,0,.6);margin:0 0 20px}
-table{width:100%;border-collapse:collapse} td{padding:10px 0;border-top:1px solid rgba(0,0,0,.08);vertical-align:top}
-td:first-child{color:rgba(0,0,0,.6);width:42%} td:last-child{font-weight:600;word-break:break-all}
-#verdict{margin-top:20px;padding:14px 16px;border-radius:14px;font-weight:700;background:rgba(120,120,128,.12)}
-#verdict.ok{background:rgba(52,199,89,.16)} #verdict.bad{background:rgba(255,59,48,.14)} #verdict.warn{background:rgba(255,149,0,.16)}
-.note{color:rgba(0,0,0,.6);font-size:13px;margin-top:16px;line-height:1.5}
-button{margin-top:16px;padding:10px 18px;border:0;border-radius:980px;background:#0071e3;color:#fff;font-weight:600;cursor:pointer}
-</style></head><body><div class="card">
-<h1>Leak test</h1>
-<p class="sub">What a website sees from this account page, through the current route.</p>
-<table>
-<tr><td>Route</td><td id="route">…</td></tr>
-<tr><td>Public IP (exit)</td><td id="ip">checking…</td></tr>
-<tr><td>IP location (approx.)</td><td id="iploc">checking…</td></tr>
-<tr><td>Public IP seen by this webview</td><td id="webip">checking…</td></tr>
-<tr><td>Direct IP (for comparison)</td><td id="direct">…</td></tr>
-<tr><td>Timezone presented</td><td id="tz">…</td></tr>
-<tr><td>Timezone offset</td><td id="offset">…</td></tr>
-<tr><td>Language presented</td><td id="lang">…</td></tr>
-<tr><td>Geolocation</td><td id="geo">checking…</td></tr>
-<tr><td>WebRTC</td><td id="rtc">checking…</td></tr>
-<tr><td>DNS</td><td>Names resolve at the route's end (forwarded unresolved through VPN/proxy). Resolver identity is not tested — that needs a third-party DNS-leak service.</td></tr>
-</table>
-<div id="verdict">Running checks…</div>
-<button onclick="location.reload()">Run again</button>
-<p class="note">This page runs inside the account view, so it uses the exact same route and privacy isolation as muse.ai. The exit IP is measured by the app through the same route as your account pages (IP echo services see only that exit IP). Use the Back button to return to Muse. Note: each Muse account also has a timezone stored on Muse's servers — this page cannot see or change that.</p>
-</div>
-<script>
-const q = new URLSearchParams(location.search);
-const route = q.get('route') || 'direct';
-const directIp = q.get('directIp') || '';
-const expectedTz = q.get('expectedTz') || '';
-document.getElementById('route').textContent = route;
-document.getElementById('direct').textContent = directIp || 'unknown';
-const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown';
-document.getElementById('tz').textContent = tz + (expectedTz ? ' (expected ' + expectedTz + ')' : '');
-document.getElementById('offset').textContent = 'UTC' + (new Date().getTimezoneOffset() <= 0 ? '+' : '-') + Math.abs(new Date().getTimezoneOffset()/60) + 'h';
-document.getElementById('lang').textContent = navigator.language + ' [' + (navigator.languages||[]).join(', ') + ']';
-let exitIp = null, exitSameAsDirect = false, webIp = null, webDone = false;
-function verdict() {
-  const el = document.getElementById('verdict');
-  if (!webDone) { el.textContent = 'Running checks…'; return; }
-  if (!exitIp) { el.textContent = 'Could not check the exit IP. If the route is blocked, that is the fail-closed protection working.'; el.className='warn'; return; }
-  if (route === 'direct') {
-    if (expectedTz && tz !== expectedTz) { el.textContent = 'Timezone leak: the page presents ' + tz + ' but Privacy isolation should present ' + expectedTz + ' (the selected VPN profile), even with the VPN off.'; el.className='bad'; return; }
-    el.textContent = expectedTz
-      ? 'Direct route: websites see your real IP, and the presented timezone matches the selected VPN profile (' + expectedTz + '), as expected.'
-      : 'Direct route: websites see your real IP and system timezone/language because Privacy isolation is set to System. In Auto mode this never happens.';
-    el.className=''; return;
-  }
-  if (webIp && exitIp && webIp !== exitIp) { el.textContent = 'LEAK: this webview itself exits from ' + webIp + ' but the app route exits from ' + exitIp + ' — page traffic is bypassing the VPN/proxy.'; el.className='bad'; return; }
-  if (directIp && exitSameAsDirect) { el.textContent = 'LEAK: the exit IP equals your direct IP while a VPN/proxy route is selected.'; el.className='bad'; return; }
-  if (expectedTz && tz !== expectedTz) { el.textContent = 'IP is routed, but the presented timezone (' + tz + ') does not match the route location (' + expectedTz + '). Check Privacy isolation.'; el.className='warn'; return; }
-  el.textContent = 'Matches the route: exit IP differs from direct and the presented timezone fits.';
-  el.className='ok';
-}
-// The exit IP is measured by the app backend through the same
-// local forwarder account traffic uses — never by a fetch from
-// this loopback page, whose browser path can disagree with the
-// account route and produced a false LEAK verdict (v0.3.2).
-fetch('/exit-ip?r=' + Date.now() + '&directIp=' + encodeURIComponent(directIp), {cache: 'no-store'}).then(r=>r.json()).then(d=>{
-  if (!d.ip) throw new Error(d.error || 'no ip');
-  exitIp = d.ip; exitSameAsDirect = d.sameAsDirect === true;
-  document.getElementById('ip').textContent = exitIp;
-  document.getElementById('iploc').textContent = d.location || 'unknown';
-  verdict();
-}).catch(()=>{ document.getElementById('ip').textContent='check failed'; document.getElementById('iploc').textContent='unknown'; verdict(); });
-// In-webview probe (issue #3): fetch an IP echo from inside this
-// page, so it travels the exact path account pages travel. If the
-// webview bypasses the forwarder, this IP differs from the
-// backend-measured exit above and the verdict flags a leak.
-fetch('https://api.ipify.org?format=json&r=' + Date.now(), {cache: 'no-store'}).then(r=>r.json()).then(d=>{
-  webIp = d.ip || null;
-  document.getElementById('webip').textContent = webIp || 'unknown';
-}).catch(()=>{ document.getElementById('webip').textContent='check failed (blocked route is fail-closed working)'; }).finally(()=>{ webDone = true; verdict(); });
-if (navigator.geolocation) {
-  navigator.geolocation.getCurrentPosition(
-    p=>{ document.getElementById('geo').textContent = 'shared: ' + p.coords.latitude.toFixed(3) + ', ' + p.coords.longitude.toFixed(3); },
-    e=>{ document.getElementById('geo').textContent = 'blocked / denied (' + e.message + ')'; },
-    {timeout: 4000});
-} else { document.getElementById('geo').textContent = 'not available'; }
-try {
-  const pc = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
-  const seen = new Set();
-  pc.onicecandidate = e => {
-    if (e.candidate) { const m = /(\d+\.\d+\.\d+\.\d+)/.exec(e.candidate.candidate); if (m) seen.add(m[1]); }
-    else {
-      document.getElementById('rtc').textContent = seen.size ? 'candidates exposed: ' + [...seen].join(', ') : 'no candidates (blocked)';
-    }
-  };
-  pc.createDataChannel('x'); pc.createOffer().then(o=>pc.setLocalDescription(o));
-  setTimeout(()=>{ if (document.getElementById('rtc').textContent==='checking…') document.getElementById('rtc').textContent = seen.size ? 'candidates exposed: ' + [...seen].join(', ') : 'no candidates (blocked)'; }, 3500);
-} catch (e) { document.getElementById('rtc').textContent = 'blocked (WebRTC is not available to pages)'; }
-</script></body></html>"#;
+const PAGE_HTML: &str = include_str!("../pages/uji-kebocoran.html");
 
 #[cfg(test)]
 mod tests {
@@ -402,7 +302,7 @@ mod tests {
             .unwrap()
             .into_string()
             .unwrap();
-        assert!(body.contains("Leak test"));
+        assert!(body.contains("Uji kebocoran"));
         // Backend endpoint plus in-webview echo probe (issue #3).
         assert!(body.contains("/exit-ip"));
         assert!(body.contains("api.ipify.org?format=json"));

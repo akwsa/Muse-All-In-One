@@ -115,7 +115,7 @@ pub fn clean_name(raw: &str) -> Result<String, String> {
         .take(MAX_NAME_CHARS)
         .collect();
     if name.is_empty() {
-        return Err("Write a name first.".to_string());
+        return Err("Isi namanya dulu.".to_string());
     }
     Ok(name)
 }
@@ -130,7 +130,7 @@ pub fn clean_title(raw: &str) -> Result<String, String> {
         .take(MAX_TITLE_CHARS)
         .collect();
     if title.is_empty() {
-        return Err("Write a title for this side chat first.".to_string());
+        return Err("Isi judul chatnya dulu.".to_string());
     }
     Ok(title)
 }
@@ -173,11 +173,11 @@ pub fn clean_tag(raw: &str) -> Result<String, String> {
     }
     let tag = tag.trim_start_matches('#').trim().to_string();
     if tag.is_empty() {
-        return Err("Write a label first.".to_string());
+        return Err("Isi labelnya dulu.".to_string());
     }
     if tag.chars().count() > MAX_TAG_CHARS {
         return Err(format!(
-            "That label is too long — keep it to {MAX_TAG_CHARS} characters or fewer."
+            "Label terlalu panjang. Paling banyak {MAX_TAG_CHARS} huruf."
         ));
     }
     Ok(tag)
@@ -200,11 +200,11 @@ pub fn clean_decision(raw: &str) -> Result<String, String> {
         .collect();
     let text = text.trim().to_string();
     if text.is_empty() {
-        return Err("Write the decision first.".to_string());
+        return Err("Isi keputusannya dulu.".to_string());
     }
     if text.chars().count() > MAX_DECISION_CHARS {
         return Err(format!(
-            "That note is too long — keep it to {MAX_DECISION_CHARS} characters or fewer."
+            "Catatan terlalu panjang. Paling banyak {MAX_DECISION_CHARS} huruf."
         ));
     }
     Ok(text)
@@ -221,10 +221,9 @@ pub fn valid_chat_status(status: &str) -> bool {
 pub fn validate_muse_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.len() > MAX_URL_CHARS {
-        return Err("Paste a muse.ai link first.".to_string());
+        return Err("Tempel alamat muse.ai dulu.".to_string());
     }
-    let url = url::Url::parse(raw)
-        .map_err(|_| "That link does not look like a muse.ai link.".to_string())?;
+    let url = url::Url::parse(raw).map_err(|_| "Itu bukan alamat muse.ai.".to_string())?;
     let host_ok = url
         .host_str()
         .map(|h| h.eq_ignore_ascii_case("muse.ai"))
@@ -235,7 +234,7 @@ pub fn validate_muse_url(raw: &str) -> Result<String, String> {
         || url.password().is_some()
         || url.port().is_some_and(|p| p != 443)
     {
-        return Err("Only https://muse.ai links can be saved as side chats.".to_string());
+        return Err("Hanya alamat https://muse.ai yang bisa disimpan.".to_string());
     }
     Ok(url.to_string())
 }
@@ -397,6 +396,9 @@ pub fn sanitize(
     projects.truncate(MAX_PROJECTS);
 }
 
+/// The user cannot repair such data, so one message covers it all.
+const BAD: &str = "Isinya rusak atau tidak dikenali. Tidak ada yang berubah.";
+
 /// Strict validation for backup import / undo-restore: structural
 /// damage rejects the whole payload instead of silently dropping
 /// pieces of the user's organization. Soft references (folder or
@@ -404,107 +406,62 @@ pub fn sanitize(
 /// afterwards, exactly like the load path.
 pub fn validate_strict(folders: &[AccountFolder], projects: &[Project]) -> Result<(), String> {
     if folders.len() > MAX_FOLDERS || projects.len() > MAX_PROJECTS {
-        return Err(
-            "That data contains an implausible number of folders or projects. Nothing was changed."
-                .to_string(),
-        );
+        return Err(BAD.to_string());
     }
     let mut ids: HashSet<&str> = HashSet::new();
     for folder in folders {
         if !valid_id(&folder.id) || !ids.insert(folder.id.as_str()) {
-            return Err(
-                "That data contains a duplicate or invalid folder. Nothing was changed."
-                    .to_string(),
-            );
+            return Err(BAD.to_string());
         }
-        clean_name(&folder.name).map_err(|_| {
-            "That data contains a folder without a name. Nothing was changed.".to_string()
-        })?;
+        clean_name(&folder.name).map_err(|_| BAD.to_string())?;
     }
     for project in projects {
         if !valid_id(&project.id) || !ids.insert(project.id.as_str()) {
-            return Err(
-                "That data contains a duplicate or invalid project. Nothing was changed."
-                    .to_string(),
-            );
+            return Err(BAD.to_string());
         }
-        clean_name(&project.name).map_err(|_| {
-            "That data contains a project without a name. Nothing was changed.".to_string()
-        })?;
+        clean_name(&project.name).map_err(|_| BAD.to_string())?;
         if project.chats.len() > MAX_CHATS_PER_PROJECT {
-            return Err(
-                "That data contains an implausible number of saved chats. Nothing was changed."
-                    .to_string(),
-            );
+            return Err(BAD.to_string());
         }
         for chat in &project.chats {
             if !valid_id(&chat.id) || !ids.insert(chat.id.as_str()) {
-                return Err(
-                    "That data contains a duplicate or invalid saved chat. Nothing was changed."
-                        .to_string(),
-                );
+                return Err(BAD.to_string());
             }
-            clean_title(&chat.title).map_err(|_| {
-                "That data contains a saved chat without a title. Nothing was changed.".to_string()
-            })?;
-            validate_muse_url(&chat.url).map_err(|_| {
-                "That data contains a saved chat that is not a muse.ai link. Nothing was changed."
-                    .to_string()
-            })?;
+            clean_title(&chat.title).map_err(|_| BAD.to_string())?;
+            validate_muse_url(&chat.url).map_err(|_| BAD.to_string())?;
             // Labels/status strict like the rest: a crafted
             // backup must not smuggle duplicate/over-long tags
             // or an invented status past import. Our own export
             // always writes cleaned values, and old backups
             // simply have no tags/status (serde defaults).
             if chat.tags.len() > MAX_TAGS_PER_CHAT {
-                return Err(
-                    "That data contains a saved chat with too many labels. Nothing was changed."
-                        .to_string(),
-                );
+                return Err(BAD.to_string());
             }
             let mut tag_keys: HashSet<String> = HashSet::new();
             for tag in &chat.tags {
-                let clean = clean_tag(tag).map_err(|_| {
-                    "That data contains an invalid label. Nothing was changed.".to_string()
-                })?;
+                let clean = clean_tag(tag).map_err(|_| BAD.to_string())?;
                 if clean != *tag || !tag_keys.insert(tag_key(tag)) {
-                    return Err(
-                        "That data contains a duplicate or invalid label. Nothing was changed."
-                            .to_string(),
-                    );
+                    return Err(BAD.to_string());
                 }
             }
             if !valid_chat_status(&chat.status) {
-                return Err(
-                    "That data contains a saved chat with an unknown status. Nothing was changed."
-                        .to_string(),
-                );
+                return Err(BAD.to_string());
             }
         }
         if project.decisions.len() > MAX_DECISIONS_PER_PROJECT {
-            return Err(
-                "That data contains an implausible number of decision notes. Nothing was changed."
-                    .to_string(),
-            );
+            return Err(BAD.to_string());
         }
         for note in &project.decisions {
             if !valid_id(&note.id) || !ids.insert(note.id.as_str()) {
-                return Err(
-                    "That data contains a duplicate or invalid decision note. Nothing was changed."
-                        .to_string(),
-                );
+                return Err(BAD.to_string());
             }
-            let clean = clean_decision(&note.text).map_err(|_| {
-                "That data contains an invalid decision note. Nothing was changed.".to_string()
-            })?;
+            let clean = clean_decision(&note.text).map_err(|_| BAD.to_string())?;
             if clean != note.text
                 || !(0..=MAX_DECISION_TS).contains(&note.created_at)
                 || !(0..=MAX_DECISION_TS).contains(&note.updated_at)
                 || note.updated_at < note.created_at
             {
-                return Err(
-                    "That data contains an invalid decision note. Nothing was changed.".to_string(),
-                );
+                return Err(BAD.to_string());
             }
         }
     }
@@ -516,7 +473,7 @@ pub fn validate_strict(folders: &[AccountFolder], projects: &[Project]) -> Resul
 /// caller surfaces instead of corrupting the order.
 pub fn reorder<T>(items: &mut Vec<T>, from: usize, to: usize) -> Result<(), String> {
     if from >= items.len() {
-        return Err("That item no longer exists.".to_string());
+        return Err("Yang mau dipindah sudah tidak ada.".to_string());
     }
     let to = to.min(items.len() - 1);
     if from != to {

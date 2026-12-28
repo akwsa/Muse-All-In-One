@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Uji kebocoran</title>
+<style>
+:root{--bg:#f6f4fb;--card:#fff;--ink:#1d1b26;--soft:#5b586a;--line:#e6e2f0;--ok:#d9f3df;--bad:#ffd9d6;--warn:#ffe9c7;--okline:#2f9e44;--badline:#c92a2a;--warnline:#b97700;--blob:#8f7ff0}
+@media (prefers-color-scheme:dark){:root{--bg:#17161d;--card:#232130;--ink:#f3f2f8;--soft:#b6b3c6;--line:#3a3749;--ok:#1d4429;--bad:#5a2320;--warn:#54401a;--okline:#69db7c;--badline:#ff8787;--warnline:#f7b918;--blob:#a99bff}}
+body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:var(--bg);color:var(--ink)}
+.card{position:relative;max-width:640px;margin:20px auto 0;background:var(--card);border:2px solid var(--line);border-radius:28px;padding:28px}
+.card::before{content:"";position:absolute;right:28px;top:-20px;width:64px;height:56px;border-radius:46% 46% 40% 40%;background:radial-gradient(circle at 34% 44%,#1d1b26 0 4px,#fff 5px 9px,transparent 10px),radial-gradient(circle at 66% 44%,#1d1b26 0 4px,#fff 5px 9px,transparent 10px),var(--blob);transform:rotate(6deg)}
+h1{font-size:24px;margin:0 0 4px;padding-right:76px} .sub,.note{color:var(--soft)} .note{font-size:14px;line-height:1.5}
+table{width:100%;border-collapse:collapse} th,td{padding:10px 0;border-top:2px dotted var(--line);vertical-align:top;text-align:left}
+th{color:var(--soft);font-weight:400;width:42%;padding-right:12px} td{font-weight:600;word-break:break-word}
+#verdict{display:flex;gap:12px;align-items:center;margin:20px 0;padding:14px 16px;border:2px solid var(--line);border-radius:20px;font-weight:700;background:var(--bg)}
+#verdict::before{content:"…";flex:none;width:30px;height:30px;display:grid;place-items:center;border:2px solid currentColor;border-radius:50%}
+#verdict[class=""]::before{content:"i"}
+#verdict.ok{background:var(--ok);border-color:var(--okline)} #verdict.ok::before{content:"✓"}
+#verdict.bad{background:var(--bad);border-color:var(--badline)} #verdict.bad::before{content:"✕";border-radius:6px}
+#verdict.warn{background:var(--warn);border-color:var(--warnline);border-style:dashed} #verdict.warn::before{content:"!";border-radius:10px}
+button{font:inherit;font-weight:700;padding:10px 22px;border:0;border-radius:999px;background:var(--ink);color:var(--card);cursor:pointer;transition:transform .15s}
+button:hover{transform:scale(1.05)} button:focus-visible{outline:3px solid var(--blob);outline-offset:3px}
+@media (prefers-reduced-motion:reduce){button{transition:none}}
+</style></head><body><main class="card">
+<h1>Uji kebocoran</h1>
+<p class="sub">Inilah yang dilihat situs dari halaman akun ini.</p>
+<div id="verdict" role="status">Sedang memeriksa…</div>
+<table>
+<tr><th scope="row">Jalur internet</th><td id="route">…</td></tr>
+<tr><th scope="row">Alamat IP yang dilihat situs</th><td id="ip">memeriksa…</td></tr>
+<tr><th scope="row">Perkiraan lokasi IP itu</th><td id="iploc">memeriksa…</td></tr>
+<tr><th scope="row">Alamat IP dari halaman ini</th><td id="webip">memeriksa…</td></tr>
+<tr><th scope="row">Alamat IP asli</th><td id="direct">…</td></tr>
+<tr><th scope="row">Zona waktu</th><td id="tz">…</td></tr>
+<tr><th scope="row">Bahasa</th><td id="lang">…</td></tr>
+<tr><th scope="row">Lokasi</th><td id="geo">memeriksa…</td></tr>
+<tr><th scope="row">Panggilan WebRTC</th><td id="rtc">…</td></tr>
+</table>
+<p class="note">Alamat IP diperiksa lewat layanan umum, yang hanya melihat alamat IP itu sendiri. Pencarian nama situs (DNS) tidak diperiksa di halaman ini. Zona waktu yang tersimpan di akun Muse-mu juga tidak terlihat dari sini.</p>
+<button type="button" id="again">Uji lagi</button>
+</main>
+<script>
+const q = new URLSearchParams(location.search);
+const route = q.get('route') || 'direct';
+const directIp = q.get('directIp') || '';
+const expectedTz = q.get('expectedTz') || '';
+const put = (id, text) => { document.getElementById(id).textContent = text; };
+document.getElementById('again').onclick = () => location.reload();
+put('route', { direct: 'Tanpa VPN', vpn: 'VPN' }[route] || 'Proxy manual');
+put('direct', directIp || 'tidak diketahui');
+const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+const minutes = -new Date().getTimezoneOffset();
+const pad = n => String(n).padStart(2, '0');
+put('tz', (tz || 'tidak diketahui') + ' (UTC' + (minutes < 0 ? '-' : '+') +
+  pad(Math.floor(Math.abs(minutes) / 60)) + ':' + pad(Math.abs(minutes) % 60) + ')');
+put('lang', (navigator.languages || [navigator.language]).join(', '));
+let exitIp = null, exitSameAsDirect = false, exitDone = false, webIp = null, webDone = false;
+function verdict() {
+  if (!webDone || !exitDone) return;
+  const say = (kind, text) => { document.getElementById('verdict').className = kind; put('verdict', text); };
+  const wrongTz = expectedTz && tz !== expectedTz;
+  if (route === 'direct') {
+    if (wrongTz) return say('bad', 'Zona waktu bocor. Halaman memakai ' + tz + ', seharusnya ' + expectedTz + '.');
+    return say('', 'VPN mati. Situs melihat alamat IP aslimu.');
+  }
+  // A leak seen by either probe counts, also when the other one failed.
+  if (webIp && exitIp && webIp !== exitIp) return say('bad', 'Bocor. Halaman ini keluar lewat ' + webIp + ', bukan lewat ' + exitIp + '.');
+  if (exitSameAsDirect || (webIp && webIp === directIp)) return say('bad', 'Bocor. Situs melihat alamat IP aslimu padahal VPN menyala.');
+  if (!exitIp || !webIp) return say('warn', 'Belum bisa disimpulkan, karena alamat IP gagal diperiksa. Coba uji lagi.');
+  if (!directIp) return say('warn', 'Belum bisa disimpulkan, karena alamat IP asli belum diketahui untuk dibandingkan.');
+  if (wrongTz) return say('warn', 'Alamat IP aman, tetapi zona waktu ' + tz + ' tidak cocok dengan lokasi VPN (' + expectedTz + ').');
+  say('ok', 'Aman. Alamat IP aslimu tidak terlihat dan zona waktunya sesuai.');
+}
+// Measured by the app through the forwarder every account page uses.
+fetch('/exit-ip?r=' + Date.now() + '&directIp=' + encodeURIComponent(directIp), {cache: 'no-store'}).then(r => r.json()).then(d => {
+  if (!d.ip) throw new Error(d.error || 'no ip');
+  exitIp = d.ip; exitSameAsDirect = d.sameAsDirect === true;
+  put('ip', exitIp); put('iploc', d.location || 'tidak diketahui');
+}).catch(() => { put('ip', 'gagal diperiksa'); put('iploc', 'tidak diketahui'); }).finally(() => { exitDone = true; verdict(); });
+// Measured from inside this page, so a page that goes around the
+// forwarder shows a different address and is caught.
+fetch('https://api.ipify.org?format=json&r=' + Date.now(), {cache: 'no-store'}).then(r => r.json()).then(d => {
+  webIp = d.ip || null;
+  put('webip', webIp || 'tidak diketahui');
+}).catch(() => { put('webip', 'gagal diperiksa'); }).finally(() => { webDone = true; verdict(); });
+if (navigator.geolocation) {
+  navigator.geolocation.getCurrentPosition(
+    p => put('geo', 'Dibagikan: ' + p.coords.latitude.toFixed(3) + ', ' + p.coords.longitude.toFixed(3)),
+    () => put('geo', 'Tidak dibagikan'),
+    {timeout: 4000});
+} else put('geo', 'Tidak dibagikan');
+let rtc = false;
+try { rtc = typeof RTCPeerConnection === 'function' && !!new RTCPeerConnection(); } catch (e) {}
+put('rtc', rtc ? 'Tersedia, IP asli bisa terlihat' : 'Diblokir');
+</script></body></html>

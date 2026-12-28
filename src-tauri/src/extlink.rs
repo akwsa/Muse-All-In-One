@@ -41,22 +41,6 @@ pub fn is_in_app_host(host: &str) -> bool {
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
-/// May this origin send the external-link signal? Account pages
-/// are held to muse.ai by the caller (same guard as the radar /
-/// auto-approve signals); auth popups legitimately sit on the
-/// identity-provider origins, so there any in-app host may
-/// signal — but a foreign iframe navigating to the signal path
-/// on its own origin must not spawn a system-browser tab.
-pub fn signal_host_allowed(url: &Url, test_home_active: bool) -> bool {
-    if test_home_active
-        && url.scheme() == "http"
-        && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
-    {
-        return true;
-    }
-    url.scheme() == "https" && url.host_str().is_some_and(is_in_app_host)
-}
-
 /// What an `on_navigation` callback may do with a URL. There is
 /// deliberately no "open in the system browser" outcome here: on
 /// macOS, WKWebView's navigation policy fires for every frame,
@@ -93,6 +77,23 @@ pub fn navigation_outcome(url: &Url, test_home_active: bool) -> NavigationOutcom
         Some(host) if is_in_app_host(host) => NavigationOutcome::AllowInApp,
         _ => NavigationOutcome::Deny,
     }
+}
+
+/// Where a popup opened by a Muse page may go. Connecting Gmail (or
+/// any other service) hops through hosts nobody can list up front:
+/// the provider, a broker, Google's own cookie hosts, then back to
+/// muse.ai. Refusing one of those hops left a blank white window
+/// that could never finish, so a popup may load any https page. It
+/// keeps the account's own profile and the fail-closed proxy, never
+/// reaches this machine or the LAN, and its title shows the host.
+pub fn popup_navigation_allowed(url: &Url, test_home_active: bool) -> bool {
+    if navigation_outcome(url, test_home_active) == NavigationOutcome::AllowInApp {
+        return true;
+    }
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| !is_private_or_loopback_host(host))
 }
 
 /// A URL may be handed to the system browser only when it is plain
@@ -178,11 +179,14 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Init script for account (and auth popup) webviews. Capture-phase
-/// click interception runs before the page's own handlers, so SPA
-/// routers cannot swallow the click; `window.open` is wrapped for
-/// script-opened external links. Internal links keep native
-/// behaviour, including auth popups.
+/// Init script for account webviews (popups browse natively, see
+/// `popup_navigation_allowed`). Capture-phase click interception runs
+/// before the page's own handlers, so SPA routers cannot swallow the
+/// click; `window.open` is wrapped for script-opened external links.
+/// Internal links keep native behaviour, including auth popups. A
+/// `window.open` that asks for a sized popup is a connect/sign-in
+/// flow, not a link: it stays in the app, where the account is
+/// signed in, instead of going to the system browser.
 pub fn init_script() -> &'static str {
     r#"(function () {
   if (window.__museDeckExternalLinks) return;
@@ -221,9 +225,17 @@ pub fn init_script() -> &'static str {
     signal(href);
   }, true);
   var nativeOpen = window.open;
-  window.open = function (url) {
+  window.open = function (url, name, features) {
     if (url) {
       var href = isExternal(String(url));
+      if (href && /^https:/.test(href)
+          && /\b(popup|width|height)\b/i.test(String(features || ''))) {
+        var popup = nativeOpen.call(window, 'about:blank', name, features);
+        if (popup) {
+          popup.location.href = href;
+          return popup;
+        }
+      }
       if (href) {
         // Same forgery guard for script-opened links: no user
         // activation, no system-browser tab.
@@ -244,6 +256,34 @@ mod tests {
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn popup_may_hop_over_any_https_site_but_not_the_lan() {
+        for raw in [
+            "about:blank",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://accounts.youtube.com/accounts/SetSID",
+            "https://broker.example.com/oauth/start",
+            "https://muse.ai/oauth/callback?code=x",
+        ] {
+            assert!(popup_navigation_allowed(&url(raw), false), "{raw}");
+        }
+        for raw in [
+            "http://broker.example.com/",
+            "https://192.168.1.1/",
+            "https://localhost/",
+            "https://[::1]/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(!popup_navigation_allowed(&url(raw), false), "{raw}");
+        }
+        // The account page itself keeps its short list.
+        assert_eq!(
+            navigation_outcome(&url("https://broker.example.com/"), false),
+            NavigationOutcome::Deny
+        );
     }
 
     #[test]
@@ -358,7 +398,14 @@ mod tests {
     }
 
     #[test]
-    fn trailing_dot_host_stays_in_app_and_signal_hosts_are_bounded() {
+    fn signal_to_internal_or_scheme_is_refused() {
+        let signal = url("https://muse.ai/__muse-deck-external/https%3A%2F%2Fmuse.ai%2Fchat");
+        assert!(is_signal(&signal));
+        assert_eq!(parse_signal(&signal), None);
+    }
+
+    #[test]
+    fn trailing_dot_host_stays_in_app_and_clicks_cannot_be_forged() {
         // muse.ai. is the same host; it must not be treated as
         // external (system browser on the real IP).
         assert!(is_in_app_host("muse.ai."));
@@ -367,31 +414,9 @@ mod tests {
             navigation_outcome(&url("https://muse.ai./chat"), false),
             NavigationOutcome::AllowInApp
         );
-        // Auth-popup signals may only come from in-app origins; a
-        // foreign iframe navigating to the signal path on its own
-        // origin must not open the system browser.
-        assert!(signal_host_allowed(
-            &url("https://accounts.google.com/__muse-deck-external/x"),
-            false
-        ));
-        assert!(!signal_host_allowed(
-            &url("https://js.stripe.com/__muse-deck-external/x"),
-            false
-        ));
-        assert!(!signal_host_allowed(
-            &url("http://accounts.google.com/__muse-deck-external/x"),
-            false
-        ));
         // Page script must not forge the click/open signals.
         let script = init_script();
         assert!(script.contains("event.isTrusted"));
         assert!(script.contains("userActivation"));
-    }
-
-    #[test]
-    fn signal_to_internal_or_scheme_is_refused() {
-        let signal = url("https://muse.ai/__muse-deck-external/https%3A%2F%2Fmuse.ai%2Fchat");
-        assert!(is_signal(&signal));
-        assert_eq!(parse_signal(&signal), None);
     }
 }

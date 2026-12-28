@@ -1,14 +1,13 @@
 [package]
-name = "muse-deck"
-version = "0.5.0"
-description = "Many Muse accounts in one lightweight window, with a one-click built-in VPN."
-authors = ["Muse Deck contributors"]
+name = "muse-all-in-one"
+version = "0.4.0"
+description = "Many muse.ai accounts in one light window, each with its own login. Based on Muse Deck."
+authors = ["Muse-All-In-One", "Muse Deck contributors"]
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/moccalatte/muse-deck"
 
 [lib]
-name = "muse_deck_lib"
+name = "muse_all_in_one_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -19,7 +18,6 @@ tauri = { version = "2", features = ["unstable", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-global-shortcut = "2"
 tauri-plugin-notification = "2"
 argon2 = "0.5"
 serde = { version = "1", features = ["derive"] }
@@ -38,16 +36,19 @@ rand = "0.9"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 ureq = { version = "2", features = ["socks-proxy", "tls"] }
 url = "2"
-# SSH tunnel route (optional alternative to WireGuard). Feature flags
-# are load-bearing (see AGENTS.md): "ring" is the crypto backend —
-# the default aws-lc-rs needs a C toolchain/CMake on every CI runner.
-# The cipher/kex/key features cover what current OpenSSH servers
-# offer; dropping one silently breaks logins against some VPS images.
-russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri = { version = "2", features = ["macos-proxy"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Same version Tauri uses: only to measure the room GTK gives the pages.
+gtk = "0.19"
+# Same version too: page failed / page process ended signals.
+webkit2gtk = { version = "3", features = ["v2_40"] }
+# Only for the engine feature list (2.42), which the crate above has
+# no safe wrapper for.
+webkit2gtk-sys = { version = "3", features = ["v2_42"] }
 
 [target.'cfg(windows)'.dependencies]
 # Job objects: wireproxy must die with the app, even on crash, or an

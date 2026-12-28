@@ -24,7 +24,7 @@ pub fn format_startup_error(version: &str, os: &str, stage: &str, error: &str) -
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!(
-        "Muse Deck startup problem\n\
+        "Muse-All-In-One startup problem\n\
          Version: {version}\n\
          OS: {os}\n\
          Time (unix): {secs}\n\
@@ -34,7 +34,7 @@ pub fn format_startup_error(version: &str, os: &str, stage: &str, error: &str) -
          This file contains no account data or secrets. Attach it when\n\
          reporting the problem. On Windows, a missing or broken\n\
          Microsoft Edge WebView2 Runtime is the most common cause of\n\
-         a blank window; reinstalling Muse Deck (the installer\n\
+         a blank window; reinstalling Muse-All-In-One (the installer\n\
          includes the WebView2 bootstrapper) usually fixes it.\n"
     )
 }

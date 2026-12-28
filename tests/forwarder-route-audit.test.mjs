@@ -12,7 +12,6 @@ const read = (rel) => readFileSync(join(root, rel), "utf8");
 const lib = read("src-tauri/src/lib.rs");
 const forwarder = read("src-tauri/src/forwarder.rs");
 const route = read("src-tauri/src/route.rs");
-const main = read("src/main.ts");
 
 let passed = 0;
 const ok = (label) => console.log(`PASS ${++passed} ${label}`);
@@ -58,16 +57,14 @@ ok("auth popup proxy/phase gate");
 
 // Profile switch/delete/import block before emit; persist errors
 // still reapply. Request must precede emit_state in each body.
-for (const fn of ["async fn select_profile", "async fn delete_profile", "async fn delete_alt_profile"]) {
+for (const fn of ["async fn select_profile", "async fn delete_profile"]) {
   const body = lib.slice(lib.indexOf(fn), lib.indexOf("\n}\n", lib.indexOf(fn)));
   assert.ok(body.indexOf("request_route") < body.indexOf("emit_state"), `${fn} blocks before emit`);
   assert.ok(body.includes("persisted?;"), `${fn} reports persist error after reapply`);
 }
 ok("profile switch ordering + error reapply");
 
-// Manual credentials bounded before password is saved (frontend)
-// and in set_route/apply (backend).
-assert.ok(main.includes("encode(username).length > 255"));
+// Manual credentials bounded in set_route/apply.
 assert.ok(lib.includes("username.len() > 255"));
 assert.ok(lib.includes("manual_route_valid(proxy_type, host, *port)"));
 ok("manual credential/host validation");

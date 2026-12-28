@@ -1,9 +1,7 @@
-mod altroute;
 mod autoapprove;
 mod autofill;
-mod autoinvite;
+mod awake;
 mod backup;
-mod cookie;
 mod diag;
 mod download;
 mod extlink;
@@ -16,9 +14,12 @@ mod lock;
 mod media;
 mod memory;
 mod organize;
+mod outbox;
+#[cfg(target_os = "linux")]
+mod page_privacy;
+mod pages;
 mod radar;
 mod route;
-mod sshroute;
 mod store;
 mod tunnel;
 mod update;
@@ -30,9 +31,9 @@ use route::{
     RoutePref,
 };
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use store::{Account, AltProfileMeta, Store, VpnProfileMeta, MANUAL_PASSWORD_KEY};
+use store::{Account, Store, VpnProfileMeta, MANUAL_PASSWORD_KEY};
 use tauri::webview::{
     DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse,
     WebviewBuilder,
@@ -51,12 +52,10 @@ const HOME_URL: &str = "https://muse.ai/";
 /// the capture poll files. Android twin: NEW_SIDE_CHAT_URL in
 /// Organize.kt.
 const NEW_SIDE_CHAT_URL: &str = "https://muse.ai/thread/new";
-/// Ultra-compact shell chrome the account webview must never
-/// cover: 44px icon rail + 200px panel column, 36px top bar,
-/// 22px status strip (src/styles.css grid). Keep in sync.
-const SIDEBAR_WIDTH: f64 = 244.0;
-const TOPBAR_HEIGHT: f64 = 36.0;
-const STATUS_STRIP_HEIGHT: f64 = 22.0;
+/// UI the account webview must never cover: 52px icon rail + 264px
+/// panel, 48px header, nothing below (Docs/ui/DESAIN.md). Keep in sync.
+const SIDEBAR_WIDTH: f64 = 316.0;
+const TOPBAR_HEIGHT: f64 = 48.0;
 /// Browser arguments for every webview on Windows. They must be identical
 /// for the shell, account, and auth webviews: WebView2 rejects a webview
 /// whose environment options differ from the browser process serving the
@@ -131,8 +130,7 @@ mod windows_browser_args_tests {
 /// `macos-proxy` feature) and WebKitGTK via
 /// `NetworkProxySettings` Custom on the account's data manager.
 fn validated_forwarder_proxy_url(raw: &str) -> Result<Url, String> {
-    let url =
-        Url::parse(raw).map_err(|_| "The local route forwarder address is invalid.".to_string())?;
+    let url = Url::parse(raw).map_err(|_| "Alamat penerus koneksi lokal tidak sah.".to_string())?;
     let loopback = matches!(url.host_str(), Some("127.0.0.1") | Some("[::1]"));
     if url.scheme() != "socks5"
         || !loopback
@@ -140,7 +138,7 @@ fn validated_forwarder_proxy_url(raw: &str) -> Result<Url, String> {
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err("The local route forwarder address is invalid.".to_string());
+        return Err("Alamat penerus koneksi lokal tidak sah.".to_string());
     }
     Ok(url)
 }
@@ -230,23 +228,26 @@ impl Default for Bounds {
         Bounds {
             x: SIDEBAR_WIDTH,
             y: TOPBAR_HEIGHT,
-            width: 1036.0,
-            height: 742.0,
+            width: 964.0,
+            height: 752.0,
         }
     }
 }
 
-/// A trusted auto-approve click awaiting page confirmation.
+/// An auto-approve click awaiting page confirmation.
 struct ApprovedClick {
     card: autoapprove::PendingCard,
     matched_by: autoapprove::MatchedBy,
+    /// Someone waits for the outcome: true once the page confirms
+    /// the click, false (or dropped) when there was none.
+    outcome: Option<tokio::sync::oneshot::Sender<bool>>,
     expires: std::time::Instant,
 }
 
 struct AppState {
     store: Mutex<Store>,
     machine: Mutex<RouteMachine>,
-    engine: Mutex<Option<tunnel::Engine>>,
+    engine: Mutex<Option<tunnel::Tunnel>>,
     bounds: Mutex<Bounds>,
     public_ip: Mutex<Option<String>>,
     direct_ip: Mutex<Option<String>>,
@@ -262,6 +263,11 @@ struct AppState {
     /// layered above the shell, so they must stay hidden then or they
     /// cover the modal and swallow its clicks.
     modal_open: Mutex<bool>,
+    /// Linux: the room GTK really gives the webviews, in logical
+    /// pixels. On Wayland the window's inner size also counts the
+    /// title bar, so it is taller than what the user can see.
+    #[cfg(target_os = "linux")]
+    webview_room: Mutex<Option<(f64, f64)>>,
     /// Consecutive automatic reconnect attempts since the last manual
     /// route action or long stable connection. Capped so a flapping
     /// tunnel ends in an honest Failed state instead of looping.
@@ -270,6 +276,8 @@ struct AppState {
     locked: Mutex<bool>,
     lock_attempts: Mutex<u32>,
     lockout_until: Mutex<Option<std::time::Instant>>,
+    /// Tell the user after unlocking.
+    download_cut_by_lock: std::sync::atomic::AtomicBool,
     last_activity: Mutex<std::time::Instant>,
     /// "Allow once" microphone/camera grants, keyed by
     /// (account, host, kind) with an expiry. Memory only: a once
@@ -281,6 +289,8 @@ struct AppState {
     /// Live per-account agent status from page signals (memory
     /// only; unknown after restart until pages report again).
     agent_radar: Mutex<radar::Tracker>,
+    /// Loading / ready / failed / crashed per account page.
+    pages: Mutex<pages::Tracker>,
     /// Auto-approve cards waiting in the decision inbox (memory
     /// only; still-visible cards re-report after a restart).
     auto_approve_pending: Mutex<Vec<autoapprove::PendingCard>>,
@@ -302,30 +312,6 @@ struct AppState {
     /// persisted — after a restart nothing is being tracked and
     /// the shell must not claim otherwise.
     new_chat_tracking: Mutex<Option<NewChatTracking>>,
-    /// Room-notification click targets: opaque id -> room entry key.
-    /// The key contains the room slug, so it never travels inside
-    /// the OS notification itself; only the id does. Memory only —
-    /// after a restart an old notification click just focuses the app.
-    room_notification_targets: Mutex<std::collections::HashMap<u64, String>>,
-    room_notification_seq: AtomicU64,
-    /// In-flight auto-invite page probes/sends, keyed by the
-    /// one-shot nonce embedded in the eval'd script. The value
-    /// binds the nonce to its account: a signal arriving from a
-    /// different account's webview never resolves it. Memory
-    /// only; entries are removed on signal or timeout.
-    auto_invite_pending: Mutex<
-        std::collections::HashMap<
-            String,
-            (
-                String,
-                tokio::sync::oneshot::Sender<autoinvite::PageOutcome>,
-            ),
-        >,
-    >,
-    /// Accounts with an auto-invite currently running. A second
-    /// request for the same account (double-click, overlapping
-    /// batch) fails as `busy` instead of double-sending.
-    auto_invite_busy: Mutex<std::collections::HashSet<String>>,
     /// Identical Windows browser args for every webview, built once
     /// at startup (includes --accept-lang from isolation settings).
     #[cfg(target_os = "windows")]
@@ -347,7 +333,6 @@ struct ProfileSnapshot {
 struct AccountSnapshot {
     #[serde(flatten)]
     account: Account,
-    has_stored_cookie: bool,
     /// "active" | "may-need-sign-in" | "never-opened" — derived from
     /// the last page seen. Honest session signal; no quota numbers
     /// exist to show (no stable supported source).
@@ -363,6 +348,9 @@ struct AccountSnapshot {
     /// Unix seconds when the current agent status began; null
     /// while unknown.
     status_since: Option<u64>,
+    /// Null while sleeping or before the page was opened.
+    page_state: Option<pages::PageState>,
+    page_error: Option<String>,
 }
 
 /// The in-flight new-side-chat capture, as the shell banner
@@ -406,8 +394,15 @@ struct NewChatEvent {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
+    /// Creation order. A command reply and a `state-changed` event can
+    /// reach the shell out of order; src/api drops the older one.
+    revision: u64,
     accounts: Vec<AccountSnapshot>,
     active_account_id: Option<String>,
+    /// How many accounts may run at once (see awake.rs).
+    max_awake_accounts: u32,
+    /// Suggested name for the next account ("Account 4").
+    next_account_name: String,
     profiles: Vec<ProfileSnapshot>,
     selected_profile_id: Option<String>,
     route: RoutePref,
@@ -434,7 +429,6 @@ struct Snapshot {
     zoom: f64,
     check_updates: bool,
     close_to_tray: bool,
-    hotkey: String,
     lock_enabled: bool,
     auto_lock_minutes: u32,
     locked: bool,
@@ -443,7 +437,6 @@ struct Snapshot {
     tour_done: bool,
     whats_new_seen_version: Option<String>,
     needs_onboarding: bool,
-    alt_profiles: Vec<AltProfileMeta>,
     skipped_update_version: Option<String>,
     /// Path of startup-error.txt when a previous startup failure
     /// left one, so the UI can point at the file.
@@ -455,7 +448,7 @@ struct Snapshot {
     /// Recent app events, oldest first, capped at 200. Machine
     /// labels only in detail — never names/e-mails/paths/hosts.
     activity: Vec<store::ActivityEntry>,
-    /// Auto-approve cards waiting for a trust decision, oldest
+    /// Auto-approve cards waiting for the user, oldest
     /// first. Empty unless an account has auto-approve on.
     /// Account folders + projects with saved side chats, in
     /// display order (see organize.rs).
@@ -521,18 +514,13 @@ fn sanitize_loaded_state(state: &mut store::State) {
         state.theme = "auto".to_string();
     }
     state.sanitize_activity();
-    if !matches!(
-        state.hotkey.as_str(),
-        "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off"
-    ) {
-        state.hotkey = "ctrl+alt+v".to_string();
-    }
     if let Some(lang) = &state.ui_language {
         if !matches!(lang.as_str(), "en" | "id") {
             state.ui_language = None;
         }
     }
     state.isolation = state.isolation.clone().sanitized();
+    state.max_awake_accounts = awake::clamp(state.max_awake_accounts);
     if !state
         .active_account_id
         .as_ref()
@@ -554,7 +542,7 @@ fn sanitize_loaded_state(state: &mut store::State) {
             && media::valid_kind(&permission.kind)
             && media::sanitize_host(&permission.host).is_some()
     });
-    // Auto-approve: trust entries are re-validated on load. The
+    // Auto-approve: remembered cards are re-validated on load. The
     // enabled flag is the user's own stored choice and survives;
     // backup import is the path that forces it off (backup.rs).
     for account in &mut state.accounts {
@@ -655,11 +643,19 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
             // ghost in the row forever.
             let merged_weekly = weekly_used_pct.merge(account.weekly_used_pct);
             let merged_additional = additional_millions.merge(account.additional_millions);
-            if account.weekly_used_pct != merged_weekly
+            // An open Usage screen reports every 30 s; saving the
+            // time once a minute is enough.
+            let now = now_secs();
+            let stale = account
+                .usage_seen_at
+                .is_none_or(|seen| now.saturating_sub(seen) >= 60);
+            if stale
+                || account.weekly_used_pct != merged_weekly
                 || account.additional_millions != merged_additional
             {
                 account.weekly_used_pct = merged_weekly;
                 account.additional_millions = merged_additional;
+                account.usage_seen_at = Some(now);
                 changed = true;
             }
         }
@@ -701,9 +697,9 @@ fn auto_approve_gates_open(app: &AppHandle, account_id: &str) -> bool {
         .any(|a| a.id == account_id && !a.sleeping)
 }
 
-/// Push the on/off flag into one account page (toggle/trust
+/// Push the on/off flag into one account page (toggle
 /// change, page load). The webview is never recreated; the page
-/// script re-scans immediately so a waiting trusted card
+/// script re-scans immediately so a waiting card
 /// proceeds without a reload.
 fn refresh_auto_approve(app: &AppHandle, account_id: &str) {
     let enabled = {
@@ -737,6 +733,11 @@ fn forget_auto_approve(app: &AppHandle, account_id: &str) {
         .lock()
         .unwrap()
         .retain(|(id, _), _| id != account_id);
+    state
+        .auto_approve_clicked
+        .lock()
+        .unwrap()
+        .retain(|(id, _)| id != account_id);
 }
 
 fn clear_auto_approve_state(app: &AppHandle) {
@@ -752,17 +753,13 @@ fn clear_auto_approve_state(app: &AppHandle) {
 /// does the click enter the log.
 fn eval_auto_approve_click(app: &AppHandle, card: &autoapprove::PendingCard) {
     if let Some(webview) = app.get_webview(&account_label(&card.account_id)) {
-        let _ = webview.eval(autoapprove::click_script(
-            &card.fingerprint,
-            &card.summary,
-            test_home_active(),
-        ));
+        let _ = webview.eval(autoapprove::click_script(&card.report, test_home_active()));
     }
 }
 
-/// Re-evaluate one account's pending cards after a trust change:
-/// cards that just became trusted (and are not money cards)
-/// click now; the rest stay in the inbox.
+/// Re-evaluate one account's pending cards after it was switched on
+/// or a card was remembered: what no longer needs asking is clicked
+/// now; the rest stays in the inbox.
 fn reevaluate_pending_auto_approve(app: &AppHandle, account_id: &str) {
     if !auto_approve_gates_open(app, account_id) {
         return;
@@ -779,34 +776,30 @@ fn reevaluate_pending_auto_approve(app: &AppHandle, account_id: &str) {
     let mut to_click: Vec<(autoapprove::PendingCard, autoapprove::MatchedBy)> = Vec::new();
     {
         let mut pending = state.auto_approve_pending.lock().unwrap();
-        pending.retain(|card| {
-            if card.account_id != account_id {
+        let clicked = state.auto_approve_clicked.lock().unwrap();
+        pending.retain_mut(|card| {
+            // A card that ignored its click stays for the user.
+            if card.account_id != account_id
+                || clicked.contains(&(card.account_id.clone(), card.fingerprint.clone()))
+            {
                 return true;
             }
-            let report = autoapprove::CardReport {
-                fingerprint: card.fingerprint.clone(),
-                site: card.site.clone(),
-                summary: card.summary.clone(),
-            };
-            match autoapprove::decide(&config, true, &report, &card.chat) {
-                autoapprove::Decision::Click(matched_by) => {
-                    to_click.push((card.clone(), matched_by));
-                    false
-                }
-                _ => true,
+            let verdict = autoapprove::judge(&card.report);
+            if let Some(matched_by) = autoapprove::decide(&config, &verdict) {
+                to_click.push((card.clone(), matched_by));
+                return false;
             }
+            true
         });
     }
     for (card, matched_by) in to_click {
         let key = (card.account_id.clone(), card.fingerprint.clone());
-        if state.auto_approve_clicked.lock().unwrap().contains(&key) {
-            continue;
-        }
         state.auto_approve_approved.lock().unwrap().insert(
             key,
             ApprovedClick {
                 card: card.clone(),
                 matched_by,
+                outcome: None,
                 expires: std::time::Instant::now() + std::time::Duration::from_secs(30),
             },
         );
@@ -818,7 +811,7 @@ fn reevaluate_pending_auto_approve(app: &AppHandle, account_id: &str) {
 /// account id comes from the webview's own Rust closure and the
 /// chat path from the webview's current URL — neither is taken
 /// from the page payload, so one account's page cannot report
-/// (or trust-match) for another account or another chat.
+/// for another account or another chat.
 fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapprove::Signal) {
     let state = app.state::<AppState>();
     match signal {
@@ -827,14 +820,14 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                 return;
             }
             let key = (account_id.to_string(), report.fingerprint.clone());
-            if state.auto_approve_clicked.lock().unwrap().contains(&key)
-                || state
-                    .auto_approve_approved
-                    .lock()
-                    .unwrap()
-                    .contains_key(&key)
             {
-                return; // one click per card, ever, per session
+                // A click is on its way. One that was never confirmed
+                // (the page reloaded) stops counting after 30 s.
+                let mut approved = state.auto_approve_approved.lock().unwrap();
+                approved.retain(|_, click| click.expires > std::time::Instant::now());
+                if approved.contains_key(&key) {
+                    return;
+                }
             }
             let config = {
                 let store = state.store.lock().unwrap();
@@ -855,23 +848,23 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                 .map(|url| url.path().to_string())
                 .and_then(|path| autoapprove::sanitize_chat(&path))
                 .unwrap_or_default();
-            let card = autoapprove::PendingCard {
-                account_id: account_id.to_string(),
-                fingerprint: report.fingerprint.clone(),
-                site: report.site.clone(),
-                category: report.category().map(str::to_string),
-                chat: chat.clone(),
-                summary: report.summary.clone(),
-                checkout: report.is_checkout(),
-                first_seen: now_secs(),
-            };
-            match autoapprove::decide(&config, true, &report, &chat) {
-                autoapprove::Decision::Click(matched_by) => {
+            let verdict = autoapprove::judge(&report);
+            let mut card = autoapprove::PendingCard::new(account_id, report, chat, now_secs());
+            // Already clicked and still on screen: the click did not
+            // help, so clicking again is not the answer.
+            let stuck = state.auto_approve_clicked.lock().unwrap().contains(&key);
+            if stuck {
+                card.reason = Some(autoapprove::Reason::Unclear);
+                card.can_allow = false;
+            }
+            match autoapprove::decide(&config, &verdict).filter(|_| !stuck) {
+                Some(matched_by) => {
                     state.auto_approve_approved.lock().unwrap().insert(
                         key,
                         ApprovedClick {
                             card: card.clone(),
                             matched_by,
+                            outcome: None,
                             expires: std::time::Instant::now() + std::time::Duration::from_secs(30),
                         },
                     );
@@ -883,7 +876,7 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                     eval_auto_approve_click(app, &card);
                     emit_state(app);
                 }
-                autoapprove::Decision::Pending { .. } => {
+                None => {
                     let mut pending = state.auto_approve_pending.lock().unwrap();
                     // Prune stale cards (page moved on without a
                     // gone signal) and cap per account.
@@ -893,11 +886,9 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                         .iter_mut()
                         .find(|p| p.account_id == account_id && p.fingerprint == card.fingerprint)
                     {
-                        existing.site = card.site;
-                        existing.category = card.category;
-                        existing.chat = card.chat;
-                        existing.summary = card.summary;
-                        existing.checkout = card.checkout;
+                        // Same card, freshly judged.
+                        card.first_seen = existing.first_seen;
+                        *existing = card;
                     } else {
                         let mine = pending
                             .iter()
@@ -910,7 +901,6 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                     drop(pending);
                     emit_state(app);
                 }
-                autoapprove::Decision::Ignore => {}
             }
         }
         autoapprove::Signal::Clicked(fingerprint) => {
@@ -928,26 +918,45 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                 state.auto_approve_clicked.lock().unwrap().insert(key);
                 {
                     let mut store = state.store.lock().unwrap();
+                    let summary = approved.card.stored_summary();
+                    // Allowed by hand: the same request runs by
+                    // itself from now on.
+                    if approved.matched_by == autoapprove::MatchedBy::You {
+                        let account = store.state.accounts.iter_mut().find(|a| a.id == account_id);
+                        let same = autoapprove::judge(&approved.card.report).same;
+                        if let (Some(account), Some(id)) = (account, same) {
+                            account.auto_approve.remember(autoapprove::AllowedCard {
+                                id,
+                                label: approved.card.question(),
+                                ts: now_secs(),
+                            });
+                        }
+                    }
                     autoapprove::push_log(
                         &mut store.state.auto_approve_log,
                         autoapprove::LogEntry {
                             ts: now_secs(),
                             account_id: account_id.to_string(),
-                            site: approved.card.site.clone(),
+                            site: approved.card.sites.first().cloned().unwrap_or_default(),
                             category: approved.card.category.clone(),
                             chat: approved.card.chat.clone(),
-                            summary: approved.card.summary.clone(),
+                            summary,
                             matched_by: approved.matched_by.as_str().to_string(),
                         },
                     );
                     let _ = store.save_state();
+                }
+                if let Some(outcome) = approved.outcome {
+                    let _ = outcome.send(true);
+                    reevaluate_pending_auto_approve(app, account_id);
                 }
                 emit_state(app);
             }
         }
         autoapprove::Signal::ClickMissed(fingerprint) => {
             // Card changed/vanished before the click landed: no
-            // log, and the next re-report decides afresh.
+            // log, and the next re-report decides afresh. Dropping
+            // the entry also tells whoever waits for the outcome.
             state
                 .auto_approve_approved
                 .lock()
@@ -955,6 +964,12 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                 .remove(&(account_id.to_string(), fingerprint));
         }
         autoapprove::Signal::Gone(fingerprint) => {
+            // The same question asked again later is a new card.
+            state
+                .auto_approve_clicked
+                .lock()
+                .unwrap()
+                .remove(&(account_id.to_string(), fingerprint.clone()));
             let mut pending = state.auto_approve_pending.lock().unwrap();
             let before = pending.len();
             pending.retain(|p| !(p.account_id == account_id && p.fingerprint == fingerprint));
@@ -968,6 +983,10 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
 }
 
 fn snapshot(app: &AppHandle) -> Snapshot {
+    static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Taken before any state is read: a higher number then always
+    // means "read later", so the newest one holds every change.
+    let revision = REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let state = app.state::<AppState>();
     let phase = state.machine.lock().unwrap().phase;
     let public_ip = state.public_ip.lock().unwrap().clone();
@@ -975,11 +994,13 @@ fn snapshot(app: &AppHandle) -> Snapshot {
     let message = state.message.lock().unwrap().clone();
     let locked = *state.locked.lock().unwrap();
     let radar = state.agent_radar.lock().unwrap();
+    let pages = state.pages.lock().unwrap();
     let pending_auto_approve = state.auto_approve_pending.lock().unwrap().clone();
     let now = now_secs();
     let new_chat_tracking = state.new_chat_tracking.lock().unwrap().clone();
     let store = state.store.lock().unwrap();
     Snapshot {
+        revision,
         accounts: store
             .state
             .accounts
@@ -992,9 +1013,14 @@ fn snapshot(app: &AppHandle) -> Snapshot {
                 } else {
                     radar.view(&account.id, now)
                 };
+                let (page_state, page_error) = if account.sleeping {
+                    (None, None)
+                } else {
+                    pages.view(&account.id)
+                };
                 AccountSnapshot {
-                    has_stored_cookie: store.vault_entry_status(&cookie::vault_key(&account.id))
-                        == store::VaultEntryStatus::Ok,
+                    page_state,
+                    page_error,
                     session_status: match &account.last_url {
                         None => "never-opened".to_string(),
                         Some(url) if looks_like_sign_in_url(url) => "may-need-sign-in".to_string(),
@@ -1007,6 +1033,8 @@ fn snapshot(app: &AppHandle) -> Snapshot {
             })
             .collect(),
         active_account_id: store.state.active_account_id.clone(),
+        max_awake_accounts: store.state.max_awake_accounts,
+        next_account_name: store.state.next_account_name(),
         profiles: store
             .state
             .profiles
@@ -1033,9 +1061,8 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         isolation: store.state.isolation.clone(),
         effective_isolation: current_effective(&store),
         zoom: store.state.zoom,
-        check_updates: store.state.check_updates,
+        check_updates: store.state.check_updates && update::UPDATES_ENABLED,
         close_to_tray: store.state.close_to_tray,
-        hotkey: store.state.hotkey.clone(),
         lock_enabled: store.state.lock_enabled,
         auto_lock_minutes: store.state.auto_lock_minutes,
         locked,
@@ -1044,7 +1071,6 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         tour_done: store.state.tour_done,
         whats_new_seen_version: store.state.whats_new_seen_version.clone(),
         needs_onboarding: store.fresh_install || store.state.onboarded == Some(false),
-        alt_profiles: store.state.alt_profiles.clone(),
         skipped_update_version: store.state.skipped_update_version.clone(),
         startup_error_file: diag::existing_startup_error(store.data_dir())
             .map(|p| p.to_string_lossy().to_string()),
@@ -1065,10 +1091,10 @@ fn emit_state(app: &AppHandle) {
     let snap = snapshot(app);
     if let Some(tray) = app.tray_by_id("main") {
         let status = tray_tooltip(
-            if snap.ui_language.as_deref() == Some("id") {
-                "id"
-            } else {
+            if snap.ui_language.as_deref() == Some("en") {
                 "en"
+            } else {
+                "id"
             },
             snap.locked,
             snap.phase,
@@ -1094,41 +1120,15 @@ fn open_external_system(app: &AppHandle, url: &Url) {
     if let Err(error) = tauri_plugin_opener::open_url(&target, None::<&str>) {
         toast(
             app,
-            &format!("Could not open the link in your browser: {error}"),
+            &format!("Tautan tidak bisa dibuka di browser: {error}"),
         );
     }
 }
 
-/// Register a room-notification click target and return its opaque
-/// id. Bounded: the oldest targets are evicted, so a busy room
-/// cannot grow this map forever.
-fn register_room_notification_target(
-    targets: &mut std::collections::HashMap<u64, String>,
-    id: u64,
-    room_key: String,
-) {
-    const MAX_TARGETS: usize = 64;
-    targets.insert(id, room_key);
-    while targets.len() > MAX_TARGETS {
-        if let Some(oldest) = targets.keys().min().copied() {
-            targets.remove(&oldest);
-        } else {
-            break;
-        }
-    }
-}
-
-/// System notification for app events (route drop/reconnect, update
-/// available, download finished) and room messages. Respects the
-/// user's toggle; the optional sound is played by the shell on the
-/// emitted event. Room notifications carry only an opaque target id
-/// (see AppState::room_notification_targets) so clicking one can
-/// reopen its room without the room slug entering the OS shade.
+/// System notification for app events (route drop/reconnect,
+/// download finished). Respects the user's toggle; the optional
+/// sound is played by the shell on the emitted event.
 fn notify(app: &AppHandle, title: &str, body: &str) {
-    notify_room(app, title, body, None);
-}
-
-fn notify_room(app: &AppHandle, title: &str, body: &str, room_key: Option<&str>) {
     use tauri_plugin_notification::NotificationExt;
     let (enabled, sound) = {
         let state = app.state::<AppState>();
@@ -1141,18 +1141,7 @@ fn notify_room(app: &AppHandle, title: &str, body: &str, room_key: Option<&str>)
     if !enabled {
         return;
     }
-    let mut builder = app.notification().builder().title(title).body(body);
-    if let Some(room_key) = room_key.filter(|key| !key.is_empty()) {
-        let state = app.state::<AppState>();
-        let id = state.room_notification_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        register_room_notification_target(
-            &mut state.room_notification_targets.lock().unwrap(),
-            id,
-            room_key.to_string(),
-        );
-        builder = builder.extra("roomNotificationId", id);
-    }
-    let _ = builder.show();
+    let _ = app.notification().builder().title(title).body(body).show();
     if sound {
         let _ = app.emit("notification-sound", ());
     }
@@ -1171,6 +1160,76 @@ fn user_agent() -> &'static str {
     {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
+}
+
+/// Title of a popup window: the site it shows and the account it
+/// belongs to.
+fn popup_title(host: Option<&str>, account: &str) -> String {
+    match host {
+        Some(host) => format!("{host} · {account}"),
+        None => format!("Menunggu Muse · {account}"),
+    }
+}
+
+/// How far a popup got: out to another site, and back to Muse.
+#[derive(Default)]
+struct PopupTrip {
+    left: bool,
+    returned: bool,
+}
+
+impl PopupTrip {
+    fn arrived(&mut self, scheme: &str, on_muse: bool) {
+        if scheme == "about" {
+            return;
+        }
+        self.returned = self.left && on_muse;
+        self.left |= !on_muse;
+    }
+}
+
+/// Muse closes its own popup when a connection is done, and the page
+/// behind it goes on by itself: nothing to do here. Only a sign-in
+/// that came back while the account still shows the sign-in page gets
+/// help: close the popup and reload the account.
+fn finish_sign_in_popup(window: &tauri::WebviewWindow, account_id: &str) {
+    let app = window.app_handle().clone();
+    let popup = window.label().to_string();
+    let account = account_label(account_id);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let Some(page) = app.get_webview(&account) else {
+            return;
+        };
+        if !page
+            .url()
+            .is_ok_and(|url| looks_like_sign_in_url(url.as_str()))
+        {
+            return;
+        }
+        if let Some(window) = app.get_webview_window(&popup) {
+            if window.url().is_ok_and(|url| is_account_page_url(&url)) {
+                let _ = window.close();
+                let _ = page.reload();
+            }
+        }
+    });
+}
+
+/// `window.close()` from the page only destroys the page widget; close
+/// the window with it instead of leaving an empty frame.
+#[cfg(target_os = "linux")]
+fn close_with_page(window: &tauri::WebviewWindow) {
+    use gtk::prelude::WidgetExt;
+    let (app, label) = (window.app_handle().clone(), window.label().to_string());
+    let _ = window.with_webview(move |platform| {
+        watch_input(&app, &platform.inner());
+        platform.inner().connect_destroy(move |_| {
+            if let Some(window) = app.get_webview_window(&label) {
+                let _ = window.close();
+            }
+        });
+    });
 }
 
 /// Hosts allowed to navigate inside an account webview: Muse itself and
@@ -1206,6 +1265,16 @@ fn is_account_page_url(url: &Url) -> bool {
                 host == "muse.ai" || host.ends_with(".muse.ai")
             })
             .unwrap_or(false)
+}
+
+/// Where an account page opens: its last Muse page, or Muse home.
+fn account_start_url(account: &Account) -> Url {
+    account
+        .last_url
+        .as_deref()
+        .and_then(|u| Url::parse(u).ok())
+        .filter(is_account_page_url)
+        .unwrap_or_else(|| Url::parse(&home_url()).unwrap())
 }
 
 /// Last URL looks like a sign-in page: an exact path segment, so
@@ -1363,7 +1432,7 @@ fn handle_permission_request(
                 .iter()
                 .find(|a| a.id == account_id)
                 .map(|a| a.name.clone())
-                .unwrap_or_else(|| "Account".to_string())
+                .unwrap_or_else(|| "Akun".to_string())
         };
         let _ = app.emit(
             "media-permission-request",
@@ -1408,7 +1477,7 @@ fn handle_download_event(
                 // folder the settings note still names.
                 toast(
                     app,
-                    "Your chosen download folder is unavailable, so this file goes to the default Downloads folder.",
+                    "Folder unduhan pilihanmu tidak tersedia, jadi file ini masuk ke folder Unduhan bawaan.",
                 );
             }
             let dir = custom_dir
@@ -1426,7 +1495,8 @@ fn handle_download_event(
             if let Some(path) = &path {
                 download::release_destination(path);
             }
-            match (success, path) {
+            let whole = path.as_deref().is_some_and(download::is_whole);
+            match (success && whole, path) {
                 (true, Some(path)) if path.is_file() => {
                     let final_path = download::finalize(&path);
                     // Activity detail is the extension only: file
@@ -1442,20 +1512,31 @@ fn handle_download_event(
                         .unwrap_or_default();
                     record_activity(app, "download-done", account_id, &extension);
                     emit_state(app);
-                    toast(app, &format!("Downloaded to {}", final_path.display()));
+                    toast(app, &format!("Tersimpan di {}", final_path.display()));
                     notify(
                         app,
-                        "Muse Deck — download finished",
+                        "Muse-All-In-One: unduhan selesai",
                         &final_path
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "File".to_string()),
                     );
                 }
-                (false, Some(path)) if download::discard_partial(&path) => {
-                    toast(app, "Download failed — partial file removed.");
+                (_, path) => {
+                    if let Some(path) = path {
+                        download::discard_partial(&path);
+                    }
+                    let state = app.state::<AppState>();
+                    if *state.locked.lock().unwrap() {
+                        // Nobody sees a toast on the lock screen.
+                        state.download_cut_by_lock.store(true, Ordering::SeqCst);
+                    } else {
+                        toast(
+                            app,
+                            "Unduhan terputus. File yang belum lengkap sudah dihapus, coba unduh lagi.",
+                        );
+                    }
                 }
-                _ => toast(app, "Download failed."),
             }
             true
         }
@@ -1478,17 +1559,12 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     let state = app.state::<AppState>();
     let window = app
         .get_window("main")
-        .ok_or_else(|| "Main window is gone.".to_string())?;
+        .ok_or_else(|| "Jendela utama sudah tertutup.".to_string())?;
     let label = account_label(&account.id);
     if app.get_webview(&label).is_some() {
         return Ok(());
     }
-    let start_url = account
-        .last_url
-        .as_deref()
-        .and_then(|u| Url::parse(u).ok())
-        .filter(is_account_page_url)
-        .unwrap_or_else(|| Url::parse(&home_url()).unwrap());
+    let start_url = account_start_url(account);
 
     let account_id = account.id.clone();
     let nav_account_id = account.id.clone();
@@ -1502,7 +1578,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         let store = state.store.lock().unwrap();
         (
             format!(
-                "{}{}{}{}{}",
+                "{}{}{}{}{}{}",
+                outbox::init_script(),
                 isolation::init_script(&current_effective_for(&store, &account.id)),
                 autofill::init_script(
                     account.email.as_deref(),
@@ -1512,7 +1589,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 extlink::init_script(),
                 radar::init_script(),
                 // Auto-approve detection; only the on/off flag is
-                // seeded, trust lists never enter the page.
+                // seeded, remembered cards never enter the page.
                 autoapprove::init_script(account.auto_approve.enabled, test_home_active(),)
             ),
             store.state.zoom,
@@ -1523,6 +1600,15 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         .initialization_script(init_script)
         .zoom_hotkeys_enabled(true)
         .on_navigation(move |url| {
+            // Confirm a numbered signal, so the page sends the next.
+            if (radar::is_signal(url) || autoapprove::is_signal(url))
+                && radar::signal_host_allowed(url, test_home_active())
+            {
+                let page = app_nav.get_webview(&account_label(&nav_account_id));
+                if let (Some(page), Some(number)) = (page, outbox::number(url)) {
+                    let _ = page.eval(outbox::seen_script(number));
+                }
+            }
             // Agent-status signal from the radar init script. The
             // token is whitelisted and the account id comes from
             // this closure, never from the page, so one account's
@@ -1540,25 +1626,11 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             // Auto-approve card signal from the init script. Same
             // binding as the radar: muse.ai hosts only, account
             // from this closure, navigation always denied. The
-            // trust decision itself is made in Rust.
+            // decision itself is made in Rust.
             if autoapprove::is_signal(url) {
                 if radar::signal_host_allowed(url, test_home_active()) {
                     if let Some(signal) = autoapprove::parse_signal(url) {
                         handle_auto_approve_signal(&app_nav, &nav_account_id, signal);
-                    }
-                }
-                return false;
-            }
-            // Auto-invite outcome signal from the probe/send script
-            // Rust eval'd into this account's page. Same binding as
-            // the radar: muse.ai hosts only, account from this
-            // closure, nonce must match a pending request for this
-            // account, navigation always denied. The signal carries
-            // only nonce + outcome code, never invite material.
-            if autoinvite::is_signal(url) {
-                if radar::signal_host_allowed(url, test_home_active()) {
-                    if let Some((nonce, outcome)) = autoinvite::parse_signal(url) {
-                        resolve_auto_invite_signal(&app_nav, &nav_account_id, &nonce, outcome);
                     }
                 }
                 return false;
@@ -1672,9 +1744,17 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             }
             // Auth popup: same isolated profile and same proxy as the account.
             let auth_label = format!("auth-{}", uuid::Uuid::new_v4());
-            let app_close = app_popup.clone();
-            let account_label_for_reload = account_label(&popup_account.id);
-            let auth_label_for_close = auth_label.clone();
+            let trip = std::sync::Arc::new(Mutex::new(PopupTrip::default()));
+            let popup_name = {
+                let state = app_popup.state::<AppState>();
+                let store = state.store.lock().unwrap();
+                store
+                    .state
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == popup_account.id)
+                    .map_or_else(|| popup_account.name.clone(), |a| a.name.clone())
+            };
             // Clamp the popup to the main window so it cannot open
             // taller/wider than the screen on small displays.
             let (popup_w, popup_h) = app_popup
@@ -1692,14 +1772,13 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 let state = app_popup.state::<AppState>();
                 let store = state.store.lock().unwrap();
                 format!(
-                    "{}{}{}",
+                    "{}{}",
                     isolation::init_script(&current_effective_for(&store, &popup_account.id)),
                     autofill::init_script(
                         popup_account.email.as_deref(),
                         popup_account.email_autofill,
                         test_home_active(),
                     ),
-                    extlink::init_script()
                 )
             };
             let mut window_builder = tauri::WebviewWindowBuilder::new(
@@ -1707,54 +1786,66 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 &auth_label,
                 WebviewUrl::External(url),
             )
-            .title("Sign in")
+            .title(popup_title(None, &popup_name))
             .inner_size(popup_w.max(320.0), popup_h.max(420.0))
             .user_agent(user_agent())
             .initialization_script(popup_init)
             .window_features(features)
             .on_navigation(move |url| {
-                if radar::is_signal(url)
-                    || autoapprove::is_signal(url)
-                    || autoinvite::is_signal(url)
-                {
+                // Shell signals mean nothing here, whatever page
+                // the popup is on.
+                if radar::is_signal(url) || autoapprove::is_signal(url) || extlink::is_signal(url) {
                     return false;
                 }
-                if extlink::is_signal(url) {
-                    // The popup legitimately sits on identity-
-                    // provider origins; a foreign iframe origin
-                    // still must not signal. Nor may a popup that
-                    // outlived a lock/modal spawn a system-browser
-                    // tab (real IP) — same gate as account pages.
-                    let gated = {
-                        let state = app_close.state::<AppState>();
-                        *state.locked.lock().unwrap() || *state.modal_open.lock().unwrap()
-                    };
-                    if !gated && extlink::signal_host_allowed(url, test_home_active()) {
-                        if let Some(target) = extlink::parse_signal(url) {
-                            if let Ok(parsed) = Url::parse(&target) {
-                                open_external_system(&app_close, &parsed);
+                // Includes the way back to muse.ai: that page hands
+                // the provider's answer to Muse, so it must load.
+                extlink::popup_navigation_allowed(url, test_home_active())
+            })
+            .on_page_load({
+                let trip = trip.clone();
+                let account_id = popup_account.id.clone();
+                move |window, payload| {
+                    let url = payload.url();
+                    match payload.event() {
+                        PageLoadEvent::Started => {
+                            // The popup has no address bar; the title
+                            // says whose page asks for a sign-in.
+                            let _ = window.set_title(&popup_title(url.host_str(), &popup_name));
+                            trip.lock()
+                                .unwrap()
+                                .arrived(url.scheme(), is_account_page_url(url));
+                        }
+                        PageLoadEvent::Finished => {
+                            if trip.lock().unwrap().returned {
+                                finish_sign_in_popup(&window, &account_id);
                             }
                         }
                     }
-                    return false;
                 }
-                if url
-                    .host_str()
-                    .map(|h| h == "muse.ai" || h.ends_with(".muse.ai"))
-                    .unwrap_or(false)
-                {
-                    if let Some(win) = app_close.get_webview_window(&auth_label_for_close) {
-                        let _ = win.close();
+            })
+            .on_new_window({
+                // A page inside the popup asks for another window:
+                // sign-in pages continue here, the rest are plain
+                // links (help, privacy) for the system browser.
+                let app = app_popup.clone();
+                let label = auth_label.clone();
+                move |url, _features| {
+                    let gated = {
+                        let state = app.state::<AppState>();
+                        *state.locked.lock().unwrap() || *state.modal_open.lock().unwrap()
+                    };
+                    if gated {
+                        return NewWindowResponse::Deny;
                     }
-                    if let Some(webview) = app_close.get_webview(&account_label_for_reload) {
-                        let _ = webview.reload();
+                    if !navigation_allowed(&url) {
+                        open_external_system(&app, &url);
+                    } else if url.scheme() == "https" {
+                        if let Some(window) = app.get_webview_window(&label) {
+                            let _ = window.navigate(url);
+                        }
                     }
-                    return false;
+                    NewWindowResponse::Deny
                 }
-                // Same silent deny as the account webview: hidden
-                // subframes in the auth popup must not spawn
-                // system-browser tabs either (issue #1).
-                navigation_allowed(url)
             });
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
@@ -1804,6 +1895,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             });
             match window_builder.build() {
                 Ok(window) => {
+                    #[cfg(target_os = "linux")]
+                    close_with_page(&window);
                     // Recheck after build: a route toggle / lock /
                     // modal landing during build already swept
                     // close_auth_popups before this window was
@@ -1849,7 +1942,19 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             }
         })
         .on_page_load(move |webview, payload| {
+            if matches!(payload.event(), PageLoadEvent::Started) {
+                // Cards of the previous page are gone with it; the
+                // new page reports its own.
+                forget_auto_approve(&app_load, &account_id);
+                page_content_arrived(&app_load, &account_id);
+            }
             if matches!(payload.event(), PageLoadEvent::Finished) {
+                app_load
+                    .state::<AppState>()
+                    .pages
+                    .lock()
+                    .unwrap()
+                    .finished(&account_id);
                 // Self-heal isolation: a page that booted on a stale
                 // stored config (previous VPN profile) gets the
                 // current config + one controlled reload, instead of
@@ -1903,6 +2008,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     }
 
     let bounds = *state.bounds.lock().unwrap();
+    state.pages.lock().unwrap().opening(&account.id);
     let webview = match window.add_child(
         builder,
         LogicalPosition::new(bounds.x, bounds.y),
@@ -1916,23 +2022,92 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             if app.get_webview(&label).is_some() {
                 return Ok(());
             }
-            return Err(format!("Could not create the account view: {e}"));
+            return Err(format!("Halaman akun tidak bisa dibuat: {e}"));
         }
     };
 
     let _ = webview.set_zoom(zoom.clamp(0.5, 1.5));
-    let active_id = {
-        let store = state.store.lock().unwrap();
-        store.state.active_account_id.clone()
-    };
-    let modal_open = *state.modal_open.lock().unwrap();
-    let locked = *state.locked.lock().unwrap();
-    let traffic_allowed = state.machine.lock().unwrap().traffic_allowed() && !locked;
-    if modal_open || !traffic_allowed || active_id.as_deref() != Some(account.id.as_str()) {
+    #[cfg(target_os = "linux")]
+    watch_page_failures(app, &webview, &account.id);
+    // Hidden until its first content arrives (page_content_arrived),
+    // so the UI's loading screen is not covered by a white page.
+    if !state.pages.lock().unwrap().has_content(&account.id) {
         let _ = webview.hide();
-    } else {
-        let _ = webview.set_focus();
     }
+    Ok(())
+}
+
+/// The page has something to show: reveal it if it is the open one.
+fn page_content_arrived(app: &AppHandle, account_id: &str) {
+    let state = app.state::<AppState>();
+    let newly = state.pages.lock().unwrap().content_arrived(account_id);
+    let active = {
+        let store = state.store.lock().unwrap();
+        store.state.active_account_id.as_deref() == Some(account_id)
+    };
+    if newly && active {
+        show_active_account_webview(app);
+    }
+    emit_state(app);
+}
+
+/// Report failed loads and ended page processes. The engine's own
+/// error page is suppressed: the UI draws that screen.
+#[cfg(target_os = "linux")]
+fn watch_page_failures(app: &AppHandle, webview: &tauri::Webview, account_id: &str) {
+    use webkit2gtk::{NetworkError, PluginError, PolicyError, WebViewExt};
+    let broke = {
+        let (app, id) = (app.clone(), account_id.to_string());
+        move |page_state: pages::PageState, error: String| {
+            app.state::<AppState>()
+                .pages
+                .lock()
+                .unwrap()
+                .broke(&id, page_state, error);
+            if let Some(webview) = app.get_webview(&account_label(&id)) {
+                let _ = webview.hide();
+            }
+            emit_state(&app);
+        }
+    };
+    let input_app = app.clone();
+    let _ = webview.with_webview(move |platform| {
+        let view = platform.inner();
+        watch_input(&input_app, &view);
+        let failed = broke.clone();
+        view.connect_load_failed(move |_, _, _, error| {
+            // Not failures: a newer load replaced this one, the app
+            // refused the address (signals, external links), or it
+            // became a download.
+            let harmless = error.matches(NetworkError::Cancelled)
+                || error.kind::<PolicyError>().is_some()
+                || error.kind::<PluginError>().is_some();
+            if !harmless {
+                failed(pages::PageState::Failed, error.message().to_string());
+            }
+            true
+        });
+        view.connect_web_process_terminated(move |_, reason| {
+            broke(pages::PageState::Crashed, format!("{reason:?}"));
+        });
+    });
+}
+
+/// Open an account page from scratch, also after it failed or crashed.
+fn open_account_page(app: &AppHandle, account_id: &str, url: Url) -> Result<(), String> {
+    let webview = app
+        .get_webview(&account_label(account_id))
+        .ok_or_else(|| "Halaman akun belum siap. Coba lagi sebentar lagi.".to_string())?;
+    app.state::<AppState>()
+        .pages
+        .lock()
+        .unwrap()
+        .opening(account_id);
+    let _ = webview.hide();
+    webview
+        .navigate(url)
+        .map_err(|e| format!("Halaman akun tidak bisa dibuka: {e}"))?;
+    emit_state(app);
     Ok(())
 }
 
@@ -2037,7 +2212,12 @@ fn show_active_account_webview(app: &AppHandle) {
     };
     for account in &accounts {
         if let Some(webview) = app.get_webview(&account_label(&account.id)) {
-            if traffic_allowed && !modal_open && active_id.as_deref() == Some(account.id.as_str()) {
+            let has_content = state.pages.lock().unwrap().has_content(&account.id);
+            if traffic_allowed
+                && !modal_open
+                && has_content
+                && active_id.as_deref() == Some(account.id.as_str())
+            {
                 let _ = webview.set_position(LogicalPosition::new(bounds.x, bounds.y));
                 let _ = webview.set_size(LogicalSize::new(bounds.width, bounds.height));
                 let _ = webview.show();
@@ -2047,6 +2227,27 @@ fn show_active_account_webview(app: &AppHandle) {
             }
         }
     }
+}
+
+/// Give the engine the language the pages present, so the header sent
+/// to sites says the same as the page. Runs before any reload.
+fn apply_page_language(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        let state = app.state::<AppState>();
+        let accounts: Vec<String> = {
+            let store = state.store.lock().unwrap();
+            page_privacy::set_language(current_effective(&store).language);
+            store.state.accounts.iter().map(|a| a.id.clone()).collect()
+        };
+        for id in accounts {
+            if let Some(webview) = app.get_webview(&account_label(&id)) {
+                let _ = webview.with_webview(|p| page_privacy::apply_language(&p.inner()));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
 }
 
 /// Push the current effective isolation config into every existing
@@ -2062,6 +2263,7 @@ fn refresh_isolation(app: &AppHandle, reload: bool) {
 /// before a route change; freshly created ones already embed the
 /// current config and must not be reloaded mid-first-load.
 fn refresh_isolation_for(app: &AppHandle, reload: bool, only_labels: Option<&[String]>) {
+    apply_page_language(app);
     // Per account: microphone/camera state in the config differs by
     // account, so each page gets its own script.
     let (scripts, traffic_allowed) = {
@@ -2086,7 +2288,7 @@ fn refresh_isolation_for(app: &AppHandle, reload: bool, only_labels: Option<&[St
                     // the page can reboot on the previous profile's
                     // timezone (v0.3.6 field bug).
                     if reload && traffic_allowed {
-                        isolation::update_and_reload_script(&eff)
+                        isolation::update_and_reload_script(&eff, &account_start_url(account))
                     } else {
                         isolation::update_script(&eff)
                     },
@@ -2095,8 +2297,25 @@ fn refresh_isolation_for(app: &AppHandle, reload: bool, only_labels: Option<&[St
             .collect();
         (scripts, traffic_allowed)
     };
-    let _ = traffic_allowed;
     for (account_id, script) in &scripts {
+        // A page that failed or crashed has nothing to reload.
+        if reload && traffic_allowed {
+            let state = app.state::<AppState>();
+            let broken = state.pages.lock().unwrap().is_broken(account_id);
+            let account = {
+                let store = state.store.lock().unwrap();
+                store
+                    .state
+                    .accounts
+                    .iter()
+                    .find(|a| &a.id == account_id && !a.sleeping)
+                    .cloned()
+            };
+            if let (true, Some(account)) = (broken, account) {
+                let _ = open_account_page(app, &account.id, account_start_url(&account));
+                continue;
+            }
+        }
         if let Some(webview) = app.get_webview(&account_label(account_id)) {
             let _ = webview.eval(script);
         }
@@ -2147,8 +2366,8 @@ fn set_message(app: &AppHandle, message: Option<String>) {
 /// App UI language for backend messages that follow it ("en" | "id").
 fn ui_lang(store: &Store) -> &'static str {
     match store.state.ui_language.as_deref() {
-        Some("id") => "id",
-        _ => "en",
+        Some("en") => "en",
+        _ => "id",
     }
 }
 
@@ -2159,13 +2378,13 @@ fn ui_lang(store: &Store) -> &'static str {
 fn tray_labels(lang: &str) -> [&'static str; 4] {
     if lang == "id" {
         [
-            "Tampilkan Muse Deck",
+            "Tampilkan Muse-All-In-One",
             "Nyalakan atau matikan VPN",
             "Kunci sekarang",
             "Keluar",
         ]
     } else {
-        ["Show Muse Deck", "Toggle VPN", "Lock now", "Quit"]
+        ["Show Muse-All-In-One", "Toggle VPN", "Lock now", "Quit"]
     }
 }
 
@@ -2180,24 +2399,16 @@ fn tray_tooltip(
     let id = lang == "id";
     if locked {
         return if id {
-            "Muse Deck — terkunci".to_string()
+            "Muse-All-In-One — terkunci".to_string()
         } else {
-            "Muse Deck — locked".to_string()
+            "Muse-All-In-One — locked".to_string()
         };
     }
     match phase {
         Phase::Connected => format!(
-            "Muse Deck — {} {}{}",
+            "Muse-All-In-One — {} {}{}",
             match route_kind {
                 "manual" => "proxy",
-                "xray" => "VLESS/VMess",
-                "ssh" => {
-                    if id {
-                        "tunnel SSH"
-                    } else {
-                        "SSH tunnel"
-                    }
-                }
                 _ => "VPN",
             },
             if id { "tersambung" } else { "connected" },
@@ -2205,23 +2416,23 @@ fn tray_tooltip(
         ),
         Phase::Connecting => {
             if id {
-                "Muse Deck — menyambung…".to_string()
+                "Muse-All-In-One — menyambung…".to_string()
             } else {
-                "Muse Deck — connecting…".to_string()
+                "Muse-All-In-One — connecting…".to_string()
             }
         }
         Phase::Failed => {
             if id {
-                "Muse Deck — rute diblokir (fail-closed)".to_string()
+                "Muse-All-In-One — rute diblokir (fail-closed)".to_string()
             } else {
-                "Muse Deck — route blocked (fail-closed)".to_string()
+                "Muse-All-In-One — route blocked (fail-closed)".to_string()
             }
         }
         Phase::Off => {
             if id {
-                "Muse Deck — langsung tanpa VPN".to_string()
+                "Muse-All-In-One — langsung tanpa VPN".to_string()
             } else {
-                "Muse Deck — Direct".to_string()
+                "Muse-All-In-One — Direct".to_string()
             }
         }
     }
@@ -2257,7 +2468,7 @@ fn refresh_tray_menu(app: &AppHandle, lang: &str) {
 /// SOCKS credentials, HTTP CONNECT shape, bracketed host) could
 /// still flip the route to Connected with dead pages, and the
 /// monitor's later forwarder probes failing never dropped a
-/// manual/Xray/SSH route.
+/// manual route.
 fn probe_via_upstream(upstream: &Upstream) -> Result<String, String> {
     let probe_forwarder = Forwarder::start()?;
     probe_forwarder.set_mode(upstream.clone());
@@ -2271,18 +2482,19 @@ fn verify_upstream_route(
     upstream: Upstream,
     what: &str,
 ) -> Result<(Upstream, Option<String>), String> {
-    let route_ip = probe_via_upstream(&upstream)
-        .map_err(|e| format!("The {what} is up but traffic does not flow through it yet. {e}"))?;
+    let route_ip = probe_via_upstream(&upstream).map_err(|e| {
+        format!("{what} sudah menyala, tetapi lalu lintas belum lewat di sana. {e}")
+    })?;
     let direct_ip = state.direct_ip.lock().unwrap().clone();
     if !route::ip_proves_route_change(direct_ip.as_deref(), &route_ip) {
         return Err(format!(
-            "The public IP did not change ({route_ip}), so the {what} is not actually carrying traffic. Account traffic stays blocked."
+            "IP publik tidak berubah ({route_ip}), jadi {what} belum benar-benar dipakai. Koneksi akun tetap ditahan."
         ));
     }
     Ok((upstream, Some(route_ip)))
 }
 
-/// Prove a loopback SOCKS5 upstream (Xray/SSH) actually carries
+/// Prove a loopback SOCKS5 upstream (wireproxy) actually carries
 /// traffic and changed the public IP — the same fail-closed proof
 /// the WireGuard route requires before unblocking.
 fn verify_local_socks_route(
@@ -2329,7 +2541,7 @@ fn ensure_direct_baseline(state: &AppState) -> bool {
     false
 }
 
-const NO_BASELINE_MESSAGE: &str = "Muse Deck could not check your real public IP first, so it cannot prove this route changed it. Account traffic stays blocked. Check the connection and try again, or switch to Direct.";
+const NO_BASELINE_MESSAGE: &str = "IP asli tidak bisa diperiksa lebih dulu, jadi perubahan IP tidak bisa dibuktikan. Koneksi akun tetap ditahan. Periksa internet lalu coba lagi, atau matikan VPN.";
 
 /// Write a probed public IP only if the route generation it was
 /// probed under is still current, atomically against a newer
@@ -2352,8 +2564,8 @@ fn write_public_ip_if_current(state: &AppState, generation: u64, ip: String) {
 fn install_engine(
     state: &AppState,
     generation: u64,
-    engine: tunnel::Engine,
-) -> Result<(), tunnel::Engine> {
+    engine: tunnel::Tunnel,
+) -> Result<(), tunnel::Tunnel> {
     let mut slot = state.engine.lock().unwrap();
     if !state.route_gate.is_current(generation) {
         return Err(engine);
@@ -2369,7 +2581,7 @@ fn install_engine(
 /// was superseded and leave a Connected phase pointing at a dead
 /// tunnel. The caller stops the taken engine outside the gate.
 /// Err(()) means superseded: touch nothing.
-fn take_engine_if_current(state: &AppState, generation: u64) -> Result<Option<tunnel::Engine>, ()> {
+fn take_engine_if_current(state: &AppState, generation: u64) -> Result<Option<tunnel::Tunnel>, ()> {
     state
         .route_gate
         .run_if_current(generation, || state.engine.lock().unwrap().take())
@@ -2406,7 +2618,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
             .lock()
             .unwrap()
             .as_deref()
-            .map(|m| m.starts_with("Reconnecting"))
+            .map(|m| m.starts_with(RECONNECTING))
             .unwrap_or(false);
         if !keep_reconnect_notice {
             set_message(app, None);
@@ -2445,15 +2657,12 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 let (profile_id, conf_text) = {
                     let store = state.store.lock().unwrap();
                     let Some(profile_id) = store.state.selected_profile_id.clone() else {
-                        return Err(
-                            "Import a WireGuard .conf profile first, then turn the VPN on."
-                                .to_string(),
-                        );
+                        return Err("Belum ada profil VPN. Impor berkas .conf dulu.".to_string());
                     };
                     let conf_text = match store.vault_get(&profile_id) {
                         Ok(Some(text)) => text,
                         Ok(None) => {
-                            return Err("The selected VPN profile is missing its stored config. Use Re-import .conf on that profile to restore it.".to_string());
+                            return Err("Isi profil VPN yang dipilih tidak ditemukan. Impor ulang file .conf untuk profil itu.".to_string());
                         }
                         Err(_) => {
                             // Undecryptable stored config (e.g. sealed
@@ -2465,9 +2674,9 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                                 .iter()
                                 .find(|p| p.id == profile_id)
                                 .map(|p| p.name.clone())
-                                .unwrap_or_else(|| "This profile".to_string());
+                                .unwrap_or_else(|| "Profil ini".to_string());
                             return Err(format!(
-                                "\u{201c}{name}\u{201d} was stored by an older version and can no longer be decrypted. Click Re-import .conf on that profile and pick the same .conf file once — after that it survives restarts."
+                                "\u{201c}{name}\u{201d} disimpan oleh versi lama dan tidak bisa dibuka lagi. Impor ulang file .conf yang sama satu kali, setelah itu profil tetap tersimpan."
                             ));
                         }
                     };
@@ -2509,7 +2718,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 }
                 // Verify through the forwarder path pages use,
                 // not straight at the tunnel SOCKS port.
-                let verified = verify_local_socks_route(&state, socks_port, "VPN tunnel");
+                let verified = verify_local_socks_route(&state, socks_port, "VPN");
                 // The socks port was picked before the engine
                 // bound it (TOCTOU): if something else grabbed it
                 // and the engine died on bind, a probe through the
@@ -2518,7 +2727,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 if tunnel.process_exited() {
                     tunnel.stop();
                     return Err(
-                        "The VPN engine stopped while connecting. Account traffic stays blocked. Try again."
+                        "Mesin VPN berhenti saat menyambung. Koneksi akun tetap ditahan. Coba lagi."
                             .to_string(),
                     );
                 }
@@ -2529,9 +2738,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                         return Err(message);
                     }
                 };
-                if let Err(mut stale) =
-                    install_engine(&state, generation, tunnel::Engine::Wireproxy(tunnel))
-                {
+                if let Err(mut stale) = install_engine(&state, generation, tunnel) {
                     stale.stop();
                     return Err("__superseded__".to_string());
                 }
@@ -2563,7 +2770,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                         Ok(password) => password.unwrap_or_default(),
                         Err(_) => {
                             return Err(
-                                "The saved manual-proxy password can no longer be decrypted. Enter it again in the manual proxy form and apply."
+                                "Password proxy manual yang tersimpan tidak bisa dibuka lagi. Isi ulang password itu."
                                     .to_string(),
                             );
                         }
@@ -2581,7 +2788,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                     || (proxy_type == "socks5" && password.len() > 255)
                 {
                     return Err(
-                        "That manual proxy setting is not valid. Check the type, host, port, and credentials, then apply again. Account traffic stays blocked."
+                        "Setelan proxy manual tidak sah. Periksa jenis, alamat, port, dan data masuknya. Koneksi akun tetap ditahan."
                             .to_string(),
                     );
                 }
@@ -2605,206 +2812,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 };
                 // Verify through the forwarder path pages use,
                 // with the exact upstream that will be installed.
-                verify_upstream_route(&state, upstream, "manual proxy")
-            }
-            RoutePref::Xray { profile_id } => {
-                let (meta, link_text, lang) = {
-                    let store = state.store.lock().unwrap();
-                    let Some(meta) = store
-                        .state
-                        .alt_profiles
-                        .iter()
-                        .find(|p| &p.id == profile_id)
-                        .cloned()
-                    else {
-                        return Err(
-                            "That VLESS/VMess profile no longer exists. Add it again under Other route options."
-                                .to_string(),
-                        );
-                    };
-                    // Kind must match the route (crafted state): an
-                    // SSH profile's secret is not a VLESS link.
-                    if meta.kind == "ssh" {
-                        return Err(
-                            "That profile is an SSH profile, not VLESS/VMess. Pick the right route under Other route options."
-                                .to_string(),
-                        );
-                    }
-                    let link_text = match store.vault_get(profile_id) {
-                        Ok(Some(text)) => text,
-                        _ => {
-                            return Err(format!(
-                                "The stored link for \u{201c}{}\u{201d} is missing or can no longer be decrypted. Delete that profile and paste the link again.",
-                                meta.name
-                            ));
-                        }
-                    };
-                    (meta, link_text, ui_lang(&store))
-                };
-                let parsed = altroute::parse_link(&link_text, lang)?;
-                // A stale attempt must not spend probe time (or
-                // stop the live engine) once a newer request —
-                // e.g. the Direct escape — has superseded it.
-                if superseded(&state) {
-                    return Err("__superseded__".to_string());
-                }
-                if !ensure_direct_baseline(&state) {
-                    return Err(NO_BASELINE_MESSAGE.to_string());
-                }
-                if superseded(&state) {
-                    return Err("__superseded__".to_string());
-                }
-                match take_engine_if_current(&state, generation) {
-                    Ok(Some(mut old)) => old.stop(),
-                    Ok(None) => {}
-                    Err(()) => return Err("__superseded__".to_string()),
-                }
-                let socks_port = tunnel::pick_socks_port()?;
-                let config = altroute::build_xray_config(&parsed, socks_port).to_string();
-                let runtime_dir = {
-                    let store = state.store.lock().unwrap();
-                    store.runtime_dir()
-                };
-                let mut engine = tunnel::XrayTunnel::start(app, &runtime_dir, &config, socks_port)?;
-                if superseded(&state) {
-                    engine.stop();
-                    return Err("__superseded__".to_string());
-                }
-                match verify_local_socks_route(&state, socks_port, &meta.summary) {
-                    Ok(result) => {
-                        // Port TOCTOU / dead session: a probe
-                        // through a squatter on the picked port
-                        // must not install a dead engine.
-                        if engine.process_exited() {
-                            engine.stop();
-                            return Err(
-                                "The Xray engine stopped while connecting. Account traffic stays blocked. Try again."
-                                    .to_string(),
-                            );
-                        }
-                        if let Err(mut stale) =
-                            install_engine(&state, generation, tunnel::Engine::Xray(engine))
-                        {
-                            stale.stop();
-                            return Err("__superseded__".to_string());
-                        }
-                        Ok(result)
-                    }
-                    Err(message) => {
-                        engine.stop();
-                        Err(message)
-                    }
-                }
-            }
-            RoutePref::Ssh { profile_id } => {
-                let (meta, secret_text, lang) = {
-                    let store = state.store.lock().unwrap();
-                    let Some(meta) = store
-                        .state
-                        .alt_profiles
-                        .iter()
-                        .find(|p| &p.id == profile_id)
-                        .cloned()
-                    else {
-                        return Err(
-                            "That SSH profile no longer exists. Add it again under Other route options."
-                                .to_string(),
-                        );
-                    };
-                    if meta.kind != "ssh" {
-                        return Err(
-                            "That profile is not an SSH profile. Pick the right route under Other route options."
-                                .to_string(),
-                        );
-                    }
-                    let secret_text = match store.vault_get(profile_id) {
-                        Ok(Some(text)) => text,
-                        _ => {
-                            return Err(format!(
-                                "The stored SSH login for \u{201c}{}\u{201d} is missing or can no longer be decrypted. Delete that profile and add it again.",
-                                meta.name
-                            ));
-                        }
-                    };
-                    (meta, secret_text, ui_lang(&store))
-                };
-                let secret: sshroute::SshSecret =
-                    serde_json::from_str(&secret_text).map_err(|_| {
-                        "The stored SSH login is damaged. Delete that profile and add it again."
-                            .to_string()
-                    })?;
-                let username = meta.username.clone().unwrap_or_default();
-                // A stale attempt must not spend probe time (or
-                // stop the live engine) once a newer request —
-                // e.g. the Direct escape — has superseded it.
-                if superseded(&state) {
-                    return Err("__superseded__".to_string());
-                }
-                if !ensure_direct_baseline(&state) {
-                    return Err(NO_BASELINE_MESSAGE.to_string());
-                }
-                if superseded(&state) {
-                    return Err("__superseded__".to_string());
-                }
-                match take_engine_if_current(&state, generation) {
-                    Ok(Some(mut old)) => old.stop(),
-                    Ok(None) => {}
-                    Err(()) => return Err("__superseded__".to_string()),
-                }
-                let socks_port = tunnel::pick_socks_port()?;
-                let (mut engine, fingerprint) =
-                    tauri::async_runtime::block_on(sshroute::connect_ssh(
-                        &meta.host,
-                        meta.port,
-                        &username,
-                        &secret,
-                        meta.host_key_fingerprint.clone(),
-                        socks_port,
-                        lang,
-                    ))?;
-                if superseded(&state) {
-                    engine.stop();
-                    return Err("__superseded__".to_string());
-                }
-                // Trust on first use: remember the fingerprint so a
-                // later change blocks loudly instead of passing.
-                if meta.host_key_fingerprint.is_none() {
-                    let mut store = state.store.lock().unwrap();
-                    if let Some(stored) = store
-                        .state
-                        .alt_profiles
-                        .iter_mut()
-                        .find(|p| &p.id == profile_id)
-                    {
-                        stored.host_key_fingerprint = Some(fingerprint);
-                        let _ = store.save_state();
-                    }
-                }
-                match verify_local_socks_route(&state, socks_port, "SSH tunnel") {
-                    Ok(result) => {
-                        // Port TOCTOU / dead session: a probe
-                        // through a squatter on the picked port
-                        // must not install a dead engine.
-                        if engine.process_exited() {
-                            engine.stop();
-                            return Err(
-                                "The SSH tunnel stopped while connecting. Account traffic stays blocked. Try again."
-                                    .to_string(),
-                            );
-                        }
-                        if let Err(mut stale) =
-                            install_engine(&state, generation, tunnel::Engine::Ssh(engine))
-                        {
-                            stale.stop();
-                            return Err("__superseded__".to_string());
-                        }
-                        Ok(result)
-                    }
-                    Err(message) => {
-                        engine.stop();
-                        Err(message)
-                    }
-                }
+                verify_upstream_route(&state, upstream, "proxy manual")
             }
         }
     })();
@@ -2820,7 +2828,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
         .lock()
         .unwrap()
         .as_deref()
-        .map(|m| m.starts_with("Reconnecting"))
+        .map(|m| m.starts_with(RECONNECTING))
         .unwrap_or(false);
     match result {
         Ok((upstream, public_ip)) => {
@@ -2843,7 +2851,10 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                     set_phase(app, Event::BeginConnect);
                     set_message(
                         app,
-                        Some("Locked. Unlock Muse Deck to restore the route.".to_string()),
+                        Some(
+                            "Terkunci. Buka kunci Muse-All-In-One untuk menyambung lagi."
+                                .to_string(),
+                        ),
                     );
                     return Flip::Locked;
                 }
@@ -2871,8 +2882,8 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
             if was_reconnecting && !pref.is_direct() && !superseded(&state) {
                 notify(
                     app,
-                    "Muse Deck \u{2014} reconnected",
-                    "The route is verified again and account pages are back.",
+                    "Muse-All-In-One: tersambung lagi",
+                    "Koneksi sudah terbukti aman lagi dan halaman akun kembali.",
                 );
             }
             // Make sure the permanent account webviews exist, show
@@ -2959,6 +2970,12 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
         }
         Err(message) if message == "__superseded__" => {}
         Err(message) => {
+            // An attempt that fails before it reaches the engine swap
+            // (profile deleted or unreadable) would leave the old
+            // tunnel running on a profile the user just removed.
+            if let Ok(Some(mut old)) = take_engine_if_current(&state, generation) {
+                old.stop();
+            }
             // Gated like the success flip: a stale failure must
             // not re-block (or re-phase) a newer route that has
             // already flipped, e.g. Direct after a tunnel error.
@@ -3105,7 +3122,7 @@ async fn set_route(app: AppHandle, pref: RoutePref) -> Result<Snapshot, String> 
     // they wait for unlock, like every other sensitive command.
     // (Unlock/startup/auto-reconnect use request_route directly.)
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     if let RoutePref::Manual {
         proxy_type,
@@ -3116,23 +3133,19 @@ async fn set_route(app: AppHandle, pref: RoutePref) -> Result<Snapshot, String> 
     {
         if !matches!(proxy_type.as_str(), "socks5" | "http") || username.len() > 255 {
             return Err(
-                "That manual proxy setting is not valid. Check the type and username, then apply again."
-                    .to_string(),
+                "Setelan proxy manual tidak sah. Periksa jenis dan nama penggunanya.".to_string(),
             );
         }
         let host = host.trim();
         if host.is_empty() || *port == 0 {
-            return Err("Enter the proxy host and port first.".to_string());
+            return Err("Isi dulu alamat dan port proxy.".to_string());
         }
         if host.len() > 253
             || !host.chars().all(|c| {
                 c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')
             })
         {
-            return Err(
-                "That proxy host does not look valid. Enter a hostname or IP address without spaces or a scheme."
-                    .to_string(),
-            );
+            return Err("Alamat proxy tidak sah. Isi nama host atau alamat IP saja.".to_string());
         }
     }
     // A manual route action resets the auto-reconnect budget.
@@ -3144,7 +3157,7 @@ async fn set_route(app: AppHandle, pref: RoutePref) -> Result<Snapshot, String> 
 #[tauri::command]
 async fn retry_route(app: AppHandle) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     *app.state::<AppState>().reconnect_attempts.lock().unwrap() = 0;
     // Decide inside the gate: reading the route first and then
@@ -3171,14 +3184,14 @@ struct NoVpnModeResult {
 /// On = Direct right away (the shell confirms the real-IP warning
 /// first; cancel never reaches here). Off = restore the previous
 /// non-direct route remembered in backend state — VPN, manual
-/// proxy, Xray or SSH — else the VPN when a profile exists, else
+/// proxy — else the VPN when a profile exists, else
 /// stay Direct and report `nothing_to_restore`. Idempotent: a
 /// repeated request for the state already in effect (rapid
 /// double-click, stale UI) changes nothing and churns no route.
 #[tauri::command]
 async fn set_no_vpn_mode(app: AppHandle, enabled: bool) -> Result<NoVpnModeResult, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     // Decide + register inside the gate: reading the route first
     // let a racing toggle/hotkey change it between the read and
@@ -3269,31 +3282,142 @@ async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
     Ok(snapshot(&app))
 }
 
-#[tauri::command]
-async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
-    let account = {
+/// Accounts the app must not put to sleep on its own: the agent is
+/// working or waits for a decision, or a new side chat is being saved.
+fn busy_accounts(app: &AppHandle) -> std::collections::HashSet<String> {
+    let state = app.state::<AppState>();
+    let ids: Vec<String> = {
+        let store = state.store.lock().unwrap();
+        store.state.accounts.iter().map(|a| a.id.clone()).collect()
+    };
+    let mut busy: std::collections::HashSet<String> = {
+        let radar = state.agent_radar.lock().unwrap();
+        let now = now_secs();
+        ids.into_iter()
+            .filter(|id| {
+                matches!(
+                    radar.view(id, now).0,
+                    radar::AgentStatus::Working | radar::AgentStatus::WaitingApproval
+                )
+            })
+            .collect()
+    };
+    if let Some(tracking) = state.new_chat_tracking.lock().unwrap().as_ref() {
+        busy.insert(tracking.account_id.clone());
+    }
+    busy
+}
+
+/// Everything that follows marking accounts as sleeping: remember the
+/// open page, drop live status, and close the webview so its memory is
+/// freed. The browser profile (the login) stays on disk.
+fn release_sleeping_accounts(app: &AppHandle, ids: &[String]) {
+    let state = app.state::<AppState>();
+    for id in ids {
+        let webview = app.get_webview(&account_label(id));
+        let url = webview
+            .as_ref()
+            .and_then(|w| w.url().ok())
+            .filter(is_account_page_url);
+        if let Some(url) = url {
+            let mut store = state.store.lock().unwrap();
+            if let Some(account) = store.state.accounts.iter_mut().find(|a| &a.id == id) {
+                account.last_url = Some(url.to_string());
+            }
+            let _ = store.save_state();
+        }
+        if let Some(webview) = webview {
+            let _ = webview.close();
+        }
+        state.agent_radar.lock().unwrap().forget(id);
+        state.pages.lock().unwrap().forget(id);
+        forget_auto_approve(app, id);
+        record_activity(app, "account-sleep", Some(id), "");
+    }
+}
+
+/// Tell the user which accounts the limit put to sleep.
+fn announce_auto_sleep(app: &AppHandle, ids: &[String]) {
+    let (names, limit) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let names: Vec<String> = store
+            .state
+            .accounts
+            .iter()
+            .filter(|a| ids.contains(&a.id))
+            .map(|a| a.name.clone())
+            .collect();
+        (names, store.state.max_awake_accounts)
+    };
+    match names.as_slice() {
+        [] => {}
+        [name] => toast(
+            app,
+            &format!("{name} ditidurkan. Paling banyak {limit} akun berjalan bersamaan."),
+        ),
+        _ => toast(
+            app,
+            &format!(
+                "{} akun ditidurkan. Paling banyak {limit} akun berjalan bersamaan.",
+                names.len()
+            ),
+        ),
+    }
+}
+
+/// Bring the number of running accounts back under the limit, as far
+/// as the rules in awake.rs allow. The open account keeps running.
+fn enforce_awake_limit(app: &AppHandle) -> Result<(), String> {
+    let busy = busy_accounts(app);
+    let slept = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        let account = Account {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: wgconf::sanitize_name(&name, "Account"),
-            profile_id: uuid::Uuid::new_v4().to_string(),
-            last_url: None,
-            email: None,
-            email_autofill: true,
-            last_active_at: None,
-            sleeping: false,
-            pinned: false,
-            auto_approve: autoapprove::AutoApproveConfig::default(),
-            folder_id: None,
-            weekly_used_pct: None,
-            additional_millions: None,
-        };
-        store.state.accounts.push(account.clone());
+        let slept = awake::trim(&mut store.state, &busy);
+        if !slept.is_empty() {
+            store.save_state()?;
+        }
+        slept
+    };
+    release_sleeping_accounts(app, &slept);
+    announce_auto_sleep(app, &slept);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_max_awake_accounts(app: AppHandle, count: u32) -> Result<Snapshot, String> {
+    if awake::clamp(count) != count {
+        return Err(format!(
+            "Batas akun berjalan harus antara 1 dan {}.",
+            awake::MAX_LIMIT
+        ));
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.max_awake_accounts = count;
+        store.save_state()?;
+    }
+    enforce_awake_limit(&app)?;
+    show_active_account_webview(&app);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+#[tauri::command]
+async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
+    let busy = busy_accounts(&app);
+    let (account, slept) = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let slept = awake::make_room(&mut store.state, None, &busy)?;
+        let name = wgconf::sanitize_name(&name, &store.state.next_account_name());
+        let account = store.state.push_new_account(name, Some(now_secs()));
         store.state.active_account_id = Some(account.id.clone());
         store.save_state()?;
-        account
+        (account, slept)
     };
+    release_sleeping_accounts(&app, &slept);
     // Create the permanent webview now; it stays hidden while the route
     // is blocked/connecting or a modal is open, and loads through the
     // forwarder once traffic is allowed.
@@ -3317,24 +3441,61 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
         Ok(()) => show_active_account_webview(&app),
         Err(e) => toast(
             &app,
-            &format!("Account added, but its page could not open yet: {e}"),
+            &format!("Akun sudah ditambahkan, tetapi halamannya belum bisa dibuka: {e}"),
         ),
     }
     record_activity(&app, "account-added", Some(&account.id), "");
+    announce_auto_sleep(&app, &slept);
     emit_state(&app);
     Ok(snapshot(&app))
 }
 
+/// Put an account on screen without waking it: a sleeping one gets the
+/// UI's sleeping screen, a running one is opened as usual.
+#[tauri::command]
+async fn view_account(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
+    }
+    let sleeping = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(sleeping) = store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.sleeping)
+        else {
+            return Err("Akun itu sudah tidak ada.".to_string());
+        };
+        if sleeping {
+            store.state.active_account_id = Some(account_id.clone());
+            store.save_state()?;
+        }
+        sleeping
+    };
+    if !sleeping {
+        return switch_account(app, account_id).await;
+    }
+    show_active_account_webview(&app);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Open an account and wake it when it sleeps. Fails with
+/// `awake-limit`, changing nothing, when the limit leaves no room.
 #[tauri::command]
 async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
-    let (accounts, was_sleeping) = {
+    let busy = busy_accounts(&app);
+    let (accounts, was_sleeping, slept) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if !store.state.accounts.iter().any(|a| a.id == account_id) {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         }
         let was_sleeping = store
             .state
@@ -3343,19 +3504,20 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             .find(|a| a.id == account_id)
             .map(|a| a.sleeping)
             .unwrap_or(false);
+        let slept = if was_sleeping {
+            awake::make_room(&mut store.state, Some(&account_id), &busy)?
+        } else {
+            Vec::new()
+        };
         store.state.active_account_id = Some(account_id.clone());
         if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
             account.sleeping = false; // switching to it wakes it
-            account.last_active_at = Some(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-            );
+            account.last_active_at = Some(now_secs());
         }
         store.save_state()?;
-        (store.state.accounts.clone(), was_sleeping)
+        (store.state.accounts.clone(), was_sleeping, slept)
     };
+    release_sleeping_accounts(&app, &slept);
     // The permanent webview should already exist; create it if an
     // earlier attempt failed, so switching doubles as a retry.
     if let Some(account) = accounts.iter().find(|a| a.id == account_id) {
@@ -3375,6 +3537,7 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
     if was_sleeping {
         record_activity(&app, "account-wake", Some(&account_id), "");
     }
+    announce_auto_sleep(&app, &slept);
     show_active_account_webview(&app);
     emit_state(&app);
     Ok(snapshot(&app))
@@ -3393,46 +3556,43 @@ async fn set_account_sleeping(
     account_id: String,
     sleeping: bool,
 ) -> Result<Snapshot, String> {
-    let (account, next_active) = {
+    if !sleeping {
+        // Wake = open it: same path as switching to the account.
+        return switch_account(app, account_id).await;
+    }
+    let next_active = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         };
-        account.sleeping = sleeping;
-        let account = account.clone();
+        if account.sleeping {
+            drop(store);
+            return Ok(snapshot(&app));
+        }
+        account.sleeping = true;
         let mut next_active = None;
-        if sleeping && store.state.active_account_id.as_deref() == Some(account_id.as_str()) {
-            let next = store.state.accounts.iter().find(|a| !a.sleeping).cloned();
-            if let Some(next) = next {
+        if store.state.active_account_id.as_deref() == Some(account_id.as_str()) {
+            if let Some(next) = store.state.accounts.iter_mut().find(|a| !a.sleeping) {
+                next.last_active_at = Some(now_secs());
+                next_active = Some(next.clone());
+            }
+            if let Some(next) = &next_active {
                 store.state.active_account_id = Some(next.id.clone());
-                next_active = Some(next);
             }
         }
         store.save_state()?;
-        (account, next_active)
+        next_active
     };
-    if sleeping {
+    release_sleeping_accounts(&app, std::slice::from_ref(&account_id));
+    if let Some(next) = &next_active {
+        create_account_webview(&app, next)?;
         app.state::<AppState>()
             .agent_radar
             .lock()
             .unwrap()
-            .forget(&account_id);
-        forget_auto_approve(&app, &account_id);
-        record_activity(&app, "account-sleep", Some(&account_id), "");
-        if let Some(webview) = app.get_webview(&account_label(&account_id)) {
-            let _ = webview.close();
-        }
-        if let Some(next) = &next_active {
-            if app.get_webview(&account_label(&next.id)).is_none() {
-                create_account_webview(&app, next)?;
-            }
-        }
-    } else {
-        // Wake = open it: same path as switching to the account.
-        return switch_account(app, account_id).await;
+            .mark_viewed(&next.id, now_secs());
     }
-    let _ = account;
     show_active_account_webview(&app);
     emit_state(&app);
     Ok(snapshot(&app))
@@ -3486,18 +3646,7 @@ async fn clean_up(app: AppHandle) -> Result<CleanupReport, String> {
         }
         slept
     };
-    for id in &slept_ids {
-        app.state::<AppState>()
-            .agent_radar
-            .lock()
-            .unwrap()
-            .forget(id);
-        forget_auto_approve(&app, id);
-        record_activity(&app, "account-sleep", Some(id), "");
-        if let Some(webview) = app.get_webview(&account_label(id)) {
-            let _ = webview.close();
-        }
-    }
+    release_sleeping_accounts(&app, &slept_ids);
     clear_page_caches(&app);
     show_active_account_webview(&app);
     emit_state(&app);
@@ -3526,9 +3675,9 @@ async fn rename_account(
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
-        return Err("That account no longer exists.".to_string());
+        return Err("Akun itu sudah tidak ada.".to_string());
     };
-    account.name = wgconf::sanitize_name(&name, "Account");
+    account.name = wgconf::sanitize_name(&name, "Akun");
     store.save_state()?;
     drop(store);
     emit_state(&app);
@@ -3541,7 +3690,7 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(index) = store.state.accounts.iter().position(|a| a.id == account_id) else {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         };
         let removed = store.state.accounts.remove(index);
         store
@@ -3555,7 +3704,6 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             .auto_approve_log
             .retain(|entry| entry.account_id != account_id);
         store.state.forget_account_references(&account_id);
-        let _ = store.vault_remove(&cookie::vault_key(&account_id));
         let was_active = store.state.active_account_id.as_deref() == Some(account_id.as_str());
         if was_active {
             // Prefer an awake account; deleting one account must
@@ -3591,16 +3739,16 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let state = app.state::<AppState>();
-        let dir = {
-            let store = state.store.lock().unwrap();
-            store.account_data_dir(&account_id)
-        };
-        let _ = std::fs::remove_dir_all(dir);
+        remove_account_folder(&app, &account_id);
     }
     close_auth_popups(&app);
     app.state::<AppState>()
         .agent_radar
+        .lock()
+        .unwrap()
+        .forget(&account_id);
+    app.state::<AppState>()
+        .pages
         .lock()
         .unwrap()
         .forget(&account_id);
@@ -3646,7 +3794,7 @@ async fn create_folder(app: AppHandle, name: String) -> Result<Snapshot, String>
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if store.state.folders.len() >= organize::MAX_FOLDERS {
-            return Err("That is the maximum number of folders.".to_string());
+            return Err("Jumlah folder sudah maksimal.".to_string());
         }
         store.state.folders.push(organize::AccountFolder {
             id: uuid::Uuid::new_v4().to_string(),
@@ -3669,7 +3817,7 @@ async fn rename_folder(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(folder) = store.state.folders.iter_mut().find(|f| f.id == folder_id) else {
-            return Err("That folder no longer exists.".to_string());
+            return Err("Folder itu sudah tidak ada.".to_string());
         };
         folder.name = name;
         store.save_state()?;
@@ -3685,7 +3833,7 @@ async fn delete_folder(app: AppHandle, folder_id: String) -> Result<Snapshot, St
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(index) = store.state.folders.iter().position(|f| f.id == folder_id) else {
-            return Err("That folder no longer exists.".to_string());
+            return Err("Folder itu sudah tidak ada.".to_string());
         };
         store.state.folders.remove(index);
         for account in &mut store.state.accounts {
@@ -3708,7 +3856,7 @@ async fn set_folder_collapsed(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(folder) = store.state.folders.iter_mut().find(|f| f.id == folder_id) else {
-            return Err("That folder no longer exists.".to_string());
+            return Err("Folder itu sudah tidak ada.".to_string());
         };
         folder.collapsed = collapsed;
         store.save_state()?;
@@ -3726,7 +3874,7 @@ async fn move_folder(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(from) = store.state.folders.iter().position(|f| f.id == folder_id) else {
-            return Err("That folder no longer exists.".to_string());
+            return Err("Folder itu sudah tidak ada.".to_string());
         };
         organize::reorder(&mut store.state.folders, from, to_index)?;
         store.save_state()?;
@@ -3745,11 +3893,11 @@ async fn move_account_to_folder(
         let mut store = state.store.lock().unwrap();
         if let Some(id) = &folder_id {
             if !store.state.folders.iter().any(|f| &f.id == id) {
-                return Err("That folder no longer exists.".to_string());
+                return Err("Folder itu sudah tidak ada.".to_string());
             }
         }
         let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         };
         account.folder_id = folder_id;
         store.save_state()?;
@@ -3764,7 +3912,7 @@ async fn create_project(app: AppHandle, name: String) -> Result<Snapshot, String
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if store.state.projects.len() >= organize::MAX_PROJECTS {
-            return Err("That is the maximum number of projects.".to_string());
+            return Err("Jumlah proyek sudah maksimal.".to_string());
         }
         store.state.projects.push(organize::Project {
             id: uuid::Uuid::new_v4().to_string(),
@@ -3789,7 +3937,7 @@ async fn rename_project(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         project.name = name;
         store.save_state()?;
@@ -3803,7 +3951,7 @@ async fn delete_project(app: AppHandle, project_id: String) -> Result<Snapshot, 
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(index) = store.state.projects.iter().position(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         store.state.projects.remove(index);
         store.save_state()?;
@@ -3821,7 +3969,7 @@ async fn set_project_collapsed(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         project.collapsed = collapsed;
         store.save_state()?;
@@ -3839,7 +3987,7 @@ async fn move_project(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(from) = store.state.projects.iter().position(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         organize::reorder(&mut store.state.projects, from, to_index)?;
         store.save_state()?;
@@ -3849,7 +3997,7 @@ async fn move_project(
 
 fn check_chat_account(store: &Store, account_id: &str) -> Result<(), String> {
     if account_id.is_empty() || !store.state.accounts.iter().any(|a| a.id == account_id) {
-        return Err("Choose an account that still exists for this side chat.".to_string());
+        return Err("Pilih akun untuk chat ini.".to_string());
     }
     Ok(())
 }
@@ -3869,10 +4017,10 @@ async fn add_saved_chat(
         let mut store = state.store.lock().unwrap();
         check_chat_account(&store, &account_id)?;
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         if project.chats.len() >= organize::MAX_CHATS_PER_PROJECT {
-            return Err("That project is full.".to_string());
+            return Err("Proyek itu sudah penuh.".to_string());
         }
         project.chats.push(organize::SavedChat {
             id: uuid::Uuid::new_v4().to_string(),
@@ -3902,34 +4050,30 @@ async fn save_current_chat(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(active_id) = store.state.active_account_id.clone() else {
-            return Err("Open an account first, then save its chat.".to_string());
+            return Err("Buka akun dulu, lalu simpan chatnya.".to_string());
         };
         let Some(account) = store.state.accounts.iter().find(|a| a.id == active_id) else {
-            return Err("Open an account first, then save its chat.".to_string());
+            return Err("Buka akun dulu, lalu simpan chatnya.".to_string());
         };
         if account.sleeping {
-            return Err(
-                "The active account is sleeping. Wake it and open the chat first.".to_string(),
-            );
+            return Err("Akun ini sedang tidur. Bangunkan dan buka chatnya dulu.".to_string());
         }
         let Some(last_url) = account.last_url.clone() else {
-            return Err(
-                "This account has not opened a Muse page yet. Open the chat first.".to_string(),
-            );
+            return Err("Akun ini belum membuka halaman Muse. Buka chatnya dulu.".to_string());
         };
         if looks_like_sign_in_url(&last_url) {
             return Err(
-                "This account is on a sign-in page. Sign in and open the chat first.".to_string(),
+                "Akun ini masih di halaman login. Login dan buka chatnya dulu.".to_string(),
             );
         }
         let url = organize::validate_muse_url(&last_url).map_err(|_| {
-            "The current page is not a muse.ai chat page, so it cannot be saved.".to_string()
+            "Halaman yang terbuka bukan muse.ai, jadi tidak bisa disimpan.".to_string()
         })?;
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         if project.chats.len() >= organize::MAX_CHATS_PER_PROJECT {
-            return Err("That project is full.".to_string());
+            return Err("Proyek itu sudah penuh.".to_string());
         }
         project.chats.push(organize::SavedChat {
             id: uuid::Uuid::new_v4().to_string(),
@@ -3960,10 +4104,10 @@ async fn update_saved_chat(
         let mut store = state.store.lock().unwrap();
         check_chat_account(&store, &account_id)?;
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         let Some(chat) = project.chats.iter_mut().find(|c| c.id == chat_id) else {
-            return Err("That saved chat no longer exists.".to_string());
+            return Err("Chat tersimpan itu sudah tidak ada.".to_string());
         };
         chat.title = title;
         chat.url = url;
@@ -3983,10 +4127,10 @@ async fn delete_saved_chat(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         let Some(index) = project.chats.iter().position(|c| c.id == chat_id) else {
-            return Err("That saved chat no longer exists.".to_string());
+            return Err("Chat tersimpan itu sudah tidak ada.".to_string());
         };
         project.chats.remove(index);
         store.save_state()?;
@@ -4000,10 +4144,10 @@ fn find_saved_chat_mut<'a>(
     chat_id: &str,
 ) -> Result<&'a mut organize::SavedChat, String> {
     let Some(project) = projects.iter_mut().find(|p| p.id == project_id) else {
-        return Err("That project no longer exists.".to_string());
+        return Err("Proyek itu sudah tidak ada.".to_string());
     };
     let Some(chat) = project.chats.iter_mut().find(|c| c.id == chat_id) else {
-        return Err("That saved chat no longer exists.".to_string());
+        return Err("Chat tersimpan itu sudah tidak ada.".to_string());
     };
     Ok(chat)
 }
@@ -4028,10 +4172,10 @@ async fn add_chat_tag(
             .iter()
             .any(|t| organize::tag_key(t) == organize::tag_key(&tag))
         {
-            return Err("That chat already has this label.".to_string());
+            return Err("Chat ini sudah punya label itu.".to_string());
         }
         if chat.tags.len() >= organize::MAX_TAGS_PER_CHAT {
-            return Err("That chat already has the maximum number of labels.".to_string());
+            return Err("Label di chat ini sudah maksimal.".to_string());
         }
         chat.tags.push(tag);
         store.save_state()?;
@@ -4052,7 +4196,7 @@ async fn remove_chat_tag(
         let mut store = state.store.lock().unwrap();
         let chat = find_saved_chat_mut(&mut store.state.projects, &project_id, &chat_id)?;
         let Some(index) = chat.tags.iter().position(|t| organize::tag_key(t) == key) else {
-            return Err("That label is no longer on this chat.".to_string());
+            return Err("Label itu sudah tidak ada di chat ini.".to_string());
         };
         chat.tags.remove(index);
         store.save_state()?;
@@ -4072,7 +4216,7 @@ async fn set_chat_status(
     status: String,
 ) -> Result<Snapshot, String> {
     if !organize::valid_chat_status(&status) {
-        return Err("That status is not one of running, done, or stuck.".to_string());
+        return Err("Status itu tidak dikenal.".to_string());
     }
     {
         let state = app.state::<AppState>();
@@ -4095,12 +4239,10 @@ async fn add_decision_note(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         if project.decisions.len() >= organize::MAX_DECISIONS_PER_PROJECT {
-            return Err(
-                "That project already has the maximum number of decision notes.".to_string(),
-            );
+            return Err("Catatan keputusan di proyek ini sudah maksimal.".to_string());
         }
         let now = now_secs() as i64;
         project.decisions.push(organize::DecisionNote {
@@ -4126,10 +4268,10 @@ async fn update_decision_note(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         let Some(note) = project.decisions.iter_mut().find(|n| n.id == note_id) else {
-            return Err("That decision note no longer exists.".to_string());
+            return Err("Catatan itu sudah tidak ada.".to_string());
         };
         note.text = text;
         // Editing never rewrites when the decision was made.
@@ -4149,10 +4291,10 @@ async fn delete_decision_note(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(project) = store.state.projects.iter_mut().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         let Some(index) = project.decisions.iter().position(|n| n.id == note_id) else {
-            return Err("That decision note no longer exists.".to_string());
+            return Err("Catatan itu sudah tidak ada.".to_string());
         };
         project.decisions.remove(index);
         store.save_state()?;
@@ -4174,7 +4316,7 @@ async fn move_saved_chat(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if !store.state.projects.iter().any(|p| p.id == to_project_id) {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         }
         let Some(from_project) = store
             .state
@@ -4182,10 +4324,10 @@ async fn move_saved_chat(
             .iter_mut()
             .find(|p| p.id == from_project_id)
         else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         let Some(from) = from_project.chats.iter().position(|c| c.id == chat_id) else {
-            return Err("That saved chat no longer exists.".to_string());
+            return Err("Chat tersimpan itu sudah tidak ada.".to_string());
         };
         if from_project_id == to_project_id {
             organize::reorder(&mut from_project.chats, from, to_index)?;
@@ -4206,7 +4348,7 @@ async fn move_saved_chat(
                     .find(|p| p.id == from_project_id)
                     .unwrap();
                 source.chats.insert(from, chat);
-                return Err("That project is full.".to_string());
+                return Err("Proyek itu sudah penuh.".to_string());
             }
             let at = to_index.min(target.chats.len());
             target.chats.insert(at, chat);
@@ -4227,22 +4369,22 @@ async fn open_saved_chat(
     chat_id: String,
 ) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     let (account_id, url) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         let Some(project) = store.state.projects.iter().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         let Some(chat) = project.chats.iter().find(|c| c.id == chat_id) else {
-            return Err("That saved chat no longer exists.".to_string());
+            return Err("Chat tersimpan itu sudah tidak ada.".to_string());
         };
         if chat.account_id.is_empty()
             || !store.state.accounts.iter().any(|a| a.id == chat.account_id)
         {
             return Err(
-                "The account for this saved chat no longer exists. Edit it to choose another account, or delete it."
+                "Akun untuk chat ini sudah tidak ada. Ubah chatnya untuk memilih akun lain, atau hapus."
                     .to_string(),
             );
         }
@@ -4252,20 +4394,7 @@ async fn open_saved_chat(
     };
     switch_account(app.clone(), account_id.clone()).await?;
     let parsed = Url::parse(&url).map_err(|e| e.to_string())?;
-    match app.get_webview(&account_label(&account_id)) {
-        Some(webview) => {
-            webview
-                .navigate(parsed)
-                .map_err(|e| format!("That chat could not be opened: {e}"))?;
-        }
-        None => {
-            return Err(
-                "That account's page could not be opened yet. Try opening the account first."
-                    .to_string(),
-            );
-        }
-    }
-    emit_state(&app);
+    open_account_page(&app, &account_id, parsed)?;
     Ok(snapshot(&app))
 }
 
@@ -4284,32 +4413,19 @@ async fn open_account_thread(
     url: String,
 ) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     let url = organize::validate_muse_thread_url(&url)?;
     {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         if !store.state.accounts.iter().any(|a| a.id == account_id) {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         }
     }
     switch_account(app.clone(), account_id.clone()).await?;
     let parsed = Url::parse(&url).map_err(|e| e.to_string())?;
-    match app.get_webview(&account_label(&account_id)) {
-        Some(webview) => {
-            webview
-                .navigate(parsed)
-                .map_err(|e| format!("That chat could not be opened: {e}"))?;
-        }
-        None => {
-            return Err(
-                "That account's page could not be opened yet. Try opening the account first."
-                    .to_string(),
-            );
-        }
-    }
-    emit_state(&app);
+    open_account_page(&app, &account_id, parsed)?;
     Ok(snapshot(&app))
 }
 
@@ -4540,7 +4656,7 @@ async fn start_new_side_chat(
     title: String,
 ) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     let title = organize::clean_title(&title)?;
     if app
@@ -4551,7 +4667,7 @@ async fn start_new_side_chat(
         .is_some()
     {
         return Err(
-            "A new side chat is already being tracked. Cancel it first, or finish it.".to_string(),
+            "Masih ada chat baru yang ditunggu. Selesaikan atau batalkan dulu.".to_string(),
         );
     }
     let (project_name, account_name, last_url) = {
@@ -4559,10 +4675,10 @@ async fn start_new_side_chat(
         let store = state.store.lock().unwrap();
         check_chat_account(&store, &account_id)?;
         let Some(project) = store.state.projects.iter().find(|p| p.id == project_id) else {
-            return Err("That project no longer exists.".to_string());
+            return Err("Proyek itu sudah tidak ada.".to_string());
         };
         if project.chats.len() >= organize::MAX_CHATS_PER_PROJECT {
-            return Err("That project is full.".to_string());
+            return Err("Proyek itu sudah penuh.".to_string());
         }
         let account = store
             .state
@@ -4580,10 +4696,7 @@ async fn start_new_side_chat(
     // the webview exists and the fail-closed visibility applies.
     switch_account(app.clone(), account_id.clone()).await?;
     let Some(webview) = app.get_webview(&account_label(&account_id)) else {
-        return Err(
-            "That account's page could not be opened yet. Try opening the account first."
-                .to_string(),
-        );
+        return Err("Halaman akun belum siap. Coba lagi sebentar lagi.".to_string());
     };
     // Baseline: the new-chat page itself, home, and where the
     // account was (current webview URL + persisted last_url —
@@ -4602,7 +4715,7 @@ async fn start_new_side_chat(
         *state.new_chat_tracking.lock().unwrap() = Some(NewChatTracking {
             id: id.clone(),
             project_id,
-            account_id,
+            account_id: account_id.clone(),
             title,
             project_name,
             account_name,
@@ -4610,13 +4723,13 @@ async fn start_new_side_chat(
         });
     }
     let new_chat_page = Url::parse(&new_side_chat_url()).map_err(|e| e.to_string())?;
-    if let Err(error) = webview.navigate(new_chat_page) {
+    if let Err(error) = open_account_page(&app, &account_id, new_chat_page) {
         // Nothing to track if the page never opens: clear the
         // slot so the banner cannot claim a dead capture.
         let state = app.state::<AppState>();
         *state.new_chat_tracking.lock().unwrap() = None;
         emit_state(&app);
-        return Err(format!("The new-chat page could not be opened: {error}"));
+        return Err(error);
     }
     tauri::async_runtime::spawn(poll_new_side_chat(app.clone(), id, baseline));
     emit_state(&app);
@@ -4674,9 +4787,18 @@ async fn restore_organize(
 /// active account when it closes.
 #[tauri::command]
 async fn set_modal_open(app: AppHandle, open: bool) -> Result<(), String> {
-    {
+    let was_open = {
         let state = app.state::<AppState>();
-        *state.modal_open.lock().unwrap() = open;
+        let mut modal_open = state.modal_open.lock().unwrap();
+        std::mem::replace(&mut *modal_open, open)
+    };
+    if open && !was_open {
+        // A dialog that a page triggered (microphone) opens while the
+        // hidden page still holds the keyboard: Tab and Escape would
+        // go nowhere.
+        if let Some(shell) = app.get_webview("shell") {
+            let _ = shell.set_focus();
+        }
     }
     if open {
         // An already-open auth popup is a separate window and
@@ -4727,7 +4849,7 @@ fn import_profile_inner(
 ) -> Result<Snapshot, String> {
     if text.len() > MAX_CONF_BYTES {
         return Err(
-            "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you."
+            "Berkas ini terlalu besar untuk profil WireGuard. Pilih berkas .conf dari penyedia VPN-mu."
                 .to_string(),
         );
     }
@@ -4746,7 +4868,7 @@ fn import_profile_inner(
         let store = state.store.lock().unwrap();
         if let Some(target) = &target_profile_id {
             if !store.state.profiles.iter().any(|p| &p.id == target) {
-                return Err("That profile no longer exists.".to_string());
+                return Err("Profil itu sudah tidak ada.".to_string());
             }
         }
         match store
@@ -4760,7 +4882,7 @@ fn import_profile_inner(
                     && !store.profile_needs_reimport(&existing.id) =>
             {
                 return Err(format!(
-                    "This exact config is already imported as \u{201c}{}\u{201d}. Select it in the profile list instead of importing it again.",
+                    "Berkas ini sudah pernah diimpor sebagai \u{201c}{}\u{201d}. Pilih saja profil itu di daftar.",
                     existing.name
                 ));
             }
@@ -4775,7 +4897,7 @@ fn import_profile_inner(
                 // that needs re-import; landing it on the explicit
                 // target would duplicate the config across profiles.
                 return Err(format!(
-                    "This exact config already belongs to \u{201c}{}\u{201d}. Re-import it onto that profile instead.",
+                    "Berkas ini milik profil \u{201c}{}\u{201d}. Impor ulang lewat profil itu.",
                     existing.name
                 ));
             }
@@ -4783,9 +4905,10 @@ fn import_profile_inner(
         }
     };
     let profile_id = heal_target.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let (route_is_vpn, persisted) = {
+    let (route_is_vpn, isolation_changed, persisted) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
+        let before = current_effective(&store);
         // A vault failure before any in-memory change is a clean
         // error; a save failure after the selection change is
         // not — the reconnect below must still run so the old
@@ -4798,12 +4921,12 @@ fn import_profile_inner(
             existing.endpoint_port = summary.endpoint_port;
             existing.config_hash = Some(hash);
             if !name.trim().is_empty() {
-                existing.name = wgconf::sanitize_name(&name, "VPN profile");
+                existing.name = wgconf::sanitize_name(&name, "Profil VPN");
             }
         } else {
             store.state.profiles.push(VpnProfileMeta {
                 id: profile_id.clone(),
-                name: wgconf::sanitize_name(&name, "VPN profile"),
+                name: wgconf::sanitize_name(&name, "Profil VPN"),
                 provider: wgconf::sanitize_name(&provider, "WireGuard"),
                 endpoint_host: summary.endpoint_host.clone(),
                 endpoint_port: summary.endpoint_port,
@@ -4812,7 +4935,11 @@ fn import_profile_inner(
         }
         store.state.selected_profile_id = Some(profile_id);
         let persisted = store.save_state();
-        (matches!(store.state.route, RoutePref::Vpn), persisted)
+        (
+            matches!(store.state.route, RoutePref::Vpn),
+            effective_values_changed(&before, &current_effective(&store)),
+            persisted,
+        )
     };
     if route_is_vpn {
         // The imported profile is now selected; reconnect through it
@@ -4823,13 +4950,13 @@ fn import_profile_inner(
     } else {
         // Selected profile changed: isolation follows it immediately,
         // VPN off included.
-        refresh_isolation(app, true);
+        refresh_isolation(app, isolation_changed);
     }
     record_activity(app, "profile-import", None, "wireguard");
     if !summary.full_tunnel {
         toast(
             app,
-            "Note: this config does not route all traffic (AllowedIPs is not 0.0.0.0/0).",
+            "Catatan: profil VPN ini tidak mengalihkan semua lalu lintas (AllowedIPs bukan 0.0.0.0/0).",
         );
     }
     emit_state(app);
@@ -4846,11 +4973,19 @@ async fn import_profile(
     profile_id: Option<String>,
 ) -> Result<Snapshot, String> {
     let text = read_text_capped(&path, MAX_CONF_BYTES)
-        .map_err(|e| format!("Could not read that file: {e}"))?
+        .map_err(|e| format!("Berkas itu tidak bisa dibaca: {e}"))?
         .ok_or_else(|| {
-            "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you."
+            "Berkas ini terlalu besar untuk profil WireGuard. Pilih berkas .conf dari penyedia VPN-mu."
                 .to_string()
         })?;
+    // Provider files are named after their place ("sg-sin-01.conf"),
+    // which also decides the timezone the pages present.
+    let name = match std::path::Path::new(&path).file_stem() {
+        Some(stem) if name.trim().is_empty() && profile_id.is_none() => {
+            stem.to_string_lossy().into_owned()
+        }
+        _ => name,
+    };
     import_profile_inner(&app, provider, name, text, profile_id)
 }
 
@@ -4865,7 +5000,7 @@ async fn import_profile_text(
     profile_id: Option<String>,
 ) -> Result<Snapshot, String> {
     if text.trim().is_empty() {
-        return Err("Paste the whole .conf contents first.".to_string());
+        return Err("Tempel dulu seluruh isi berkas .conf.".to_string());
     }
     import_profile_inner(&app, provider, name, text, profile_id)
 }
@@ -4876,7 +5011,7 @@ async fn select_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if !store.state.profiles.iter().any(|p| p.id == profile_id) {
-            return Err("That profile no longer exists.".to_string());
+            return Err("Profil itu sudah tidak ada.".to_string());
         }
         let before = current_effective(&store);
         store.state.selected_profile_id = Some(profile_id);
@@ -4919,9 +5054,9 @@ async fn rename_profile(
     let mut store = state.store.lock().unwrap();
     let before = current_effective(&store);
     let Some(profile) = store.state.profiles.iter_mut().find(|p| p.id == profile_id) else {
-        return Err("That profile no longer exists.".to_string());
+        return Err("Profil itu sudah tidak ada.".to_string());
     };
-    profile.name = wgconf::sanitize_name(&name, "VPN profile");
+    profile.name = wgconf::sanitize_name(&name, "Profil VPN");
     store.save_state()?;
     let changed = effective_values_changed(&before, &current_effective(&store));
     drop(store);
@@ -4938,7 +5073,7 @@ async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         if !store.state.profiles.iter().any(|p| p.id == profile_id) {
-            return Err("That profile no longer exists.".to_string());
+            return Err("Profil itu sudah tidak ada.".to_string());
         }
         let before = current_effective(&store);
         let was_selected = store.state.selected_profile_id.as_deref() == Some(profile_id.as_str());
@@ -4994,263 +5129,6 @@ async fn set_manual_password(app: AppHandle, password: String) -> Result<Snapsho
 // ------------------------------------------------- alternative routes
 // (optional VLESS/VMess + SSH; WireGuard stays the default route)
 
-/// Import a pasted vless:// or vmess:// link. The link text (which
-/// contains a UUID credential) goes to the encrypted vault; only
-/// non-secret metadata is kept in state and shown in the UI.
-#[tauri::command]
-async fn import_alt_link(app: AppHandle, name: String, link: String) -> Result<Snapshot, String> {
-    let lang = {
-        let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        ui_lang(&store)
-    };
-    let parsed = altroute::parse_link(&link, lang)?;
-    let hash = config_hash(link.trim());
-    let profile_id = uuid::Uuid::new_v4().to_string();
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        if let Some(existing) = store
-            .state
-            .alt_profiles
-            .iter()
-            .find(|p| p.config_hash.as_deref() == Some(hash.as_str()))
-        {
-            return Err(if lang == "id" {
-                format!(
-                    "Link yang sama persis sudah ada sebagai \u{201c}{}\u{201d}. Pakai profil itu saja.",
-                    existing.name
-                )
-            } else {
-                format!(
-                    "This exact link is already saved as \u{201c}{}\u{201d}. Use that profile instead.",
-                    existing.name
-                )
-            });
-        }
-        store.vault_put(&profile_id, link.trim())?;
-        let fallback = if parsed.name.trim().is_empty() {
-            format!("{} {}", parsed.summary(), parsed.host)
-        } else {
-            parsed.name.clone()
-        };
-        store.state.alt_profiles.push(AltProfileMeta {
-            id: profile_id,
-            name: wgconf::sanitize_name(
-                if name.trim().is_empty() {
-                    &fallback
-                } else {
-                    &name
-                },
-                "Route profile",
-            ),
-            kind: parsed.protocol.clone(),
-            host: parsed.host.clone(),
-            port: parsed.port,
-            summary: parsed.summary(),
-            config_hash: Some(hash),
-            username: None,
-            host_key_fingerprint: None,
-        });
-        store.save_state()?;
-    }
-    record_activity(&app, "profile-import", None, &parsed.protocol);
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Save an SSH tunnel profile. Password / private-key text goes to
-/// the encrypted vault; the key file is read here in Rust so its
-/// contents never pass through the frontend.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SshProfileInput {
-    name: String,
-    host: String,
-    port: u16,
-    username: String,
-    password: Option<String>,
-    key_path: Option<String>,
-    key_passphrase: Option<String>,
-}
-
-#[tauri::command]
-async fn save_ssh_profile(app: AppHandle, input: SshProfileInput) -> Result<Snapshot, String> {
-    let SshProfileInput {
-        name,
-        host,
-        port,
-        username,
-        password,
-        key_path,
-        key_passphrase,
-    } = input;
-    let lang = {
-        let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        ui_lang(&store)
-    };
-    sshroute::validate_ssh_fields(&host, port, &username, lang)?;
-    let secret = if let Some(path) = key_path.filter(|p| !p.trim().is_empty()) {
-        // Capped while reading: an oversized file is rejected
-        // without ever being loaded whole.
-        let key_text = read_text_capped(&path, 64 * 1024)
-            .map_err(|_| {
-                if lang == "id" {
-                    "File private key itu tidak bisa dibaca. Pilih file private key OpenSSH (bukan .pub).".to_string()
-                } else {
-                    "That private key file could not be read. Pick the OpenSSH private key (not the .pub file).".to_string()
-                }
-            })?
-            .unwrap_or_default();
-        if !key_text.contains("PRIVATE KEY") {
-            return Err(if lang == "id" {
-                "File itu sepertinya bukan private key SSH. Pilih file private key OpenSSH (bukan .pub).".to_string()
-            } else {
-                "That file does not look like an SSH private key. Pick the OpenSSH private key (not the .pub file).".to_string()
-            });
-        }
-        sshroute::SshSecret {
-            password: None,
-            key_text: Some(key_text),
-            key_passphrase: key_passphrase.filter(|p| !p.is_empty()),
-        }
-    } else {
-        let password = password.unwrap_or_default();
-        if password.is_empty() {
-            return Err(if lang == "id" {
-                "Isi password SSH, atau pilih file private key.".to_string()
-            } else {
-                "Enter the SSH password, or pick a private key file.".to_string()
-            });
-        }
-        sshroute::SshSecret {
-            password: Some(password),
-            key_text: None,
-            key_passphrase: None,
-        }
-    };
-    let secret_text = serde_json::to_string(&secret).map_err(|e| e.to_string())?;
-    let host = host.trim().to_string();
-    let username = username.trim().to_string();
-    let profile_id = uuid::Uuid::new_v4().to_string();
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        store.vault_put(&profile_id, &secret_text)?;
-        let display_name = if name.trim().is_empty() {
-            format!("SSH {host}")
-        } else {
-            name.clone()
-        };
-        store.state.alt_profiles.push(AltProfileMeta {
-            id: profile_id,
-            name: wgconf::sanitize_name(&display_name, "SSH profile"),
-            kind: "ssh".to_string(),
-            summary: format!("SSH · {username}@{host}"),
-            host,
-            port,
-            config_hash: None,
-            username: Some(username),
-            host_key_fingerprint: None,
-        });
-        store.save_state()?;
-    }
-    record_activity(&app, "profile-import", None, "ssh");
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-#[tauri::command]
-async fn delete_alt_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    let (reapply, persisted) = {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        // Validate before touching the vault: vault keys share
-        // one namespace, so an unchecked id could delete the
-        // manual-proxy password, a WireGuard config, or a stored
-        // cookie through this command.
-        if !store.state.alt_profiles.iter().any(|p| p.id == profile_id) {
-            return Err("That route profile no longer exists.".to_string());
-        }
-        let was_active = store.state.route.alt_profile_id() == Some(profile_id.as_str());
-        store.state.alt_profiles.retain(|p| p.id != profile_id);
-        // A remembered previous route must not restore a deleted
-        // profile when no-VPN mode is turned off later.
-        store.state.forget_deleted_alt_profile(&profile_id);
-        if was_active {
-            store.state.route = RoutePref::Direct;
-        }
-        // As in delete_profile: a vault/persist failure after the
-        // in-memory delete must not leave the deleted profile's
-        // tunnel carrying traffic behind a Direct-looking state.
-        let persisted = store
-            .vault_remove(&profile_id)
-            .and_then(|()| store.save_state());
-        (was_active, persisted)
-    };
-    if reapply {
-        // Never keep a tunnel running on a deleted profile.
-        // Request before emitting, so no snapshot claims Direct
-        // while the forwarder still exits via the deleted route.
-        request_route(app.clone(), RoutePref::Direct);
-    }
-    emit_state(&app);
-    persisted?;
-    Ok(snapshot(&app))
-}
-
-/// Forget the trusted SSH host key (after rebuilding a VPS). The
-/// next connection records the new fingerprint trust-on-first-use.
-#[tauri::command]
-async fn reset_ssh_host_key(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        let Some(profile) = store
-            .state
-            .alt_profiles
-            .iter_mut()
-            .find(|p| p.id == profile_id && p.kind == "ssh")
-        else {
-            return Err("That SSH profile no longer exists.".to_string());
-        };
-        profile.host_key_fingerprint = None;
-        store.save_state()?;
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Pick an SSH private key file (path only; contents are read in
-/// Rust by save_ssh_profile and never reach the frontend).
-#[tauri::command]
-async fn pick_ssh_key_file(app: AppHandle) -> Result<Option<String>, String> {
-    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
-    let mut builder = app
-        .dialog()
-        .file()
-        .set_title("Choose the SSH private key file");
-    if let Some(window) = app.get_window("main") {
-        builder = builder.set_parent(&window);
-    }
-    builder.pick_file(move |file| {
-        let path = file
-            .and_then(|f| f.into_path().ok())
-            .map(|p| p.to_string_lossy().to_string());
-        let _ = tx.send(path);
-    });
-    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
-        .await
-        .map_err(|e| format!("File picker failed: {e}"))
-}
-
 // ------------------------------------------------- account e-mail /
 // layout / profile-data cleanup
 
@@ -5282,7 +5160,7 @@ async fn set_account_email(
             }
         }
         let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         };
         account.email = cleaned;
         account.email_autofill = autofill;
@@ -5308,7 +5186,7 @@ async fn clear_account_data(app: AppHandle, account_id: String) -> Result<Snapsh
             .iter()
             .find(|a| a.id == account_id)
             .cloned()
-            .ok_or_else(|| "That account no longer exists.".to_string())?
+            .ok_or_else(|| "Akun itu sudah tidak ada.".to_string())?
     };
     if let Some(webview) = app.get_webview(&account_label(&account_id)) {
         let _ = webview.close();
@@ -5335,7 +5213,7 @@ async fn clear_account_data(app: AppHandle, account_id: String) -> Result<Snapsh
         }
         store.save_state()?;
     }
-    // Pending cards belonged to the wiped page; the trust config
+    // Pending cards belonged to the wiped page; the remembered cards
     // itself is an app setting and stays.
     forget_auto_approve(&app, &account_id);
     // Recreate the permanent webview with a clean profile. It stays
@@ -5373,175 +5251,13 @@ async fn report_startup_error(app: AppHandle, stage: String, error: String) -> R
     Ok(())
 }
 
-// ------------------------------------------------- session cookie
-// import (user's own cookie, encrypted, per account)
-
-/// Cookie operations need the account's webview; a sleeping account
-/// has none by design. Fail before touching the vault, with the
-/// remedy named, instead of storing/removing and then erroring (or
-/// claiming removal while the profile cookie survives).
-fn ensure_account_awake(app: &AppHandle, account_id: &str) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let store = state.store.lock().unwrap();
-    match store.state.accounts.iter().find(|a| a.id == account_id) {
-        None => Err("That account no longer exists.".to_string()),
-        Some(account) if account.sleeping => Err(
-            "That account is asleep. Wake it first (click it in the sidebar), then try again."
-                .to_string(),
-        ),
-        Some(_) => Ok(()),
-    }
-}
-
-fn apply_cookies_to_webview(
-    app: &AppHandle,
-    account_id: &str,
-    cookies: &[cookie::StoredCookie],
-) -> Result<(), String> {
-    // Re-validate at injection time: stored cookies can arrive via
-    // backup import, bypassing the paste parser's muse.ai guard.
-    cookie::validate_stored(cookies)?;
-    let webview = app.get_webview(&account_label(account_id)).ok_or_else(|| {
-        "That account view is not ready yet. Open the account once, then try again.".to_string()
-    })?;
-    for stored in cookies {
-        let cookie =
-            tauri::webview::cookie::Cookie::build((stored.name.clone(), stored.value.clone()))
-                .domain(stored.domain.clone())
-                .path(stored.path.clone())
-                .secure(true)
-                .http_only(true)
-                .same_site(tauri::webview::cookie::SameSite::Lax)
-                .build();
-        webview
-            .set_cookie(cookie)
-            .map_err(|e| format!("Could not set the cookie in that account: {e}"))?;
-    }
-    Ok(())
-}
-
-/// Import a pasted Muse session cookie for one account: stored
-/// encrypted in the vault, injected into that account's webview
-/// only, then the page reloads so the session takes effect.
-#[tauri::command]
-async fn import_cookie(
-    app: AppHandle,
-    account_id: String,
-    paste: String,
-) -> Result<Snapshot, String> {
-    ensure_account_awake(&app, &account_id)?;
-    let (cookies, lang) = {
-        let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        (
-            cookie::parse_cookie_paste(&paste, ui_lang(&store))?,
-            ui_lang(&store),
-        )
-    };
-    let _ = lang;
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        let text = serde_json::to_string(&cookies).map_err(|e| e.to_string())?;
-        store.vault_put(&cookie::vault_key(&account_id), &text)?;
-    }
-    // Make sure the permanent webview exists before injecting.
-    let account = {
-        let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        store
-            .state
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .cloned()
-    };
-    if let Some(account) = account {
-        create_account_webview(&app, &account)?;
-    }
-    apply_cookies_to_webview(&app, &account_id, &cookies)?;
-    if app
-        .state::<AppState>()
-        .machine
-        .lock()
-        .unwrap()
-        .traffic_allowed()
-    {
-        if let Some(webview) = app.get_webview(&account_label(&account_id)) {
-            let _ = webview.navigate(Url::parse(&home_url()).unwrap());
-        }
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Re-apply the stored cookie (e.g. after clearing profile data).
-/// Never happens automatically: signing out in the page must stick
-/// until the user explicitly re-applies.
-#[tauri::command]
-async fn apply_stored_cookie(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
-    ensure_account_awake(&app, &account_id)?;
-    let cookies: Vec<cookie::StoredCookie> = {
-        let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        match store.vault_get(&cookie::vault_key(&account_id)) {
-            Ok(Some(text)) => serde_json::from_str(&text).map_err(|_| {
-                "The stored cookie is damaged. Remove it and import again.".to_string()
-            })?,
-            _ => return Err("No cookie is stored for this account.".to_string()),
-        }
-    };
-    apply_cookies_to_webview(&app, &account_id, &cookies)?;
-    if app
-        .state::<AppState>()
-        .machine
-        .lock()
-        .unwrap()
-        .traffic_allowed()
-    {
-        if let Some(webview) = app.get_webview(&account_label(&account_id)) {
-            let _ = webview.navigate(Url::parse(&home_url()).unwrap());
-        }
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Delete the stored cookie copy and the cookies themselves from
-/// that account's webview.
-#[tauri::command]
-async fn remove_stored_cookie(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
-    ensure_account_awake(&app, &account_id)?;
-    let cookies: Vec<cookie::StoredCookie> = {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        let cookies = match store.vault_get(&cookie::vault_key(&account_id)) {
-            Ok(Some(text)) => serde_json::from_str(&text).unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        store.vault_remove(&cookie::vault_key(&account_id))?;
-        cookies
-    };
-    if let Some(webview) = app.get_webview(&account_label(&account_id)) {
-        for stored in &cookies {
-            let cookie = tauri::webview::cookie::Cookie::build((stored.name.clone(), ""))
-                .domain(stored.domain.clone())
-                .path(stored.path.clone())
-                .build();
-            let _ = webview.delete_cookie(cookie);
-        }
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
 // ------------------------------------------------- download folder /
 // notifications
 
 #[tauri::command]
 async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
-    let mut builder = app.dialog().file().set_title("Choose the download folder");
+    let mut builder = app.dialog().file().set_title("Pilih folder unduhan");
     if let Some(window) = app.get_window("main") {
         builder = builder.set_parent(&window);
     }
@@ -5553,70 +5269,7 @@ async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
     });
     tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
         .await
-        .map_err(|e| format!("Folder picker failed: {e}"))
-}
-
-/// Native save dialog for a room attachment: pick folder + name
-/// first. `None` means the user cancelled — the frontend must
-/// fetch and write nothing. A picked path is parked under a
-/// one-time id (download::park_save_path); the frontend only
-/// ever receives the id + display path, never a writable path.
-#[tauri::command]
-async fn pick_room_save_path(
-    app: AppHandle,
-    filename: String,
-) -> Result<Option<serde_json::Value>, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    // The suggested name comes from a room member: keep only its
-    // final component so it cannot steer the dialog elsewhere.
-    // Split on both separators: a Windows-style path must not
-    // survive as one component on Unix (or vice versa).
-    let safe_name = filename
-        .rsplit(['/', '\\'])
-        .next()
-        .map(str::trim)
-        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .unwrap_or("download")
-        .to_string();
-    let (tx, rx) = std::sync::mpsc::channel::<Option<std::path::PathBuf>>();
-    let mut builder = app
-        .dialog()
-        .file()
-        .set_title("Save attachment")
-        .set_file_name(&safe_name);
-    if let Some(window) = app.get_window("main") {
-        builder = builder.set_parent(&window);
-    }
-    builder.save_file(move |file| {
-        let path = file.and_then(|f| f.into_path().ok());
-        let _ = tx.send(path);
-    });
-    let path = tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
-        .await
-        .map_err(|e| format!("Save dialog failed: {e}"))?;
-    Ok(path.map(|p| {
-        let display = p.to_string_lossy().to_string();
-        let id = download::park_save_path(p);
-        serde_json::json!({ "id": id, "path": display })
-    }))
-}
-
-/// Write a downloaded room attachment to the path parked by
-/// pick_room_save_path. The id is one-time; an unknown or
-/// expired id (cancelled dialog, stale click) writes nothing.
-#[tauri::command]
-async fn write_room_saved_file(
-    app: AppHandle,
-    id: String,
-    data_b64: String,
-) -> Result<String, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    let path = download::write_parked_save(&id, &data_b64)?;
-    Ok(path.to_string_lossy().to_string())
+        .map_err(|e| format!("Jendela pilih folder gagal dibuka: {e}"))
 }
 
 #[tauri::command]
@@ -5626,9 +5279,9 @@ async fn set_download_dir(app: AppHandle, path: Option<String>) -> Result<Snapsh
     if let Some(path) = path.as_deref().filter(|p| !p.trim().is_empty()) {
         let dir = std::path::Path::new(path);
         std::fs::create_dir_all(dir)
-            .map_err(|e| format!("That folder cannot be used for downloads: {e}"))?;
+            .map_err(|e| format!("Folder itu tidak bisa dipakai untuk unduhan: {e}"))?;
         if !dir.is_dir() {
-            return Err("That path is not a folder.".to_string());
+            return Err("Itu bukan folder.".to_string());
         }
     }
     {
@@ -5658,21 +5311,13 @@ async fn set_notification_settings(
     Ok(snapshot(&app))
 }
 
-/// Frontend-originated notification (update available, room
-/// message). Title/body are capped here regardless of what the
-/// frontend built; room_key, when present, makes the notification
-/// reopen that room on click.
+/// Frontend-originated notification. Title/body are capped here
+/// regardless of what the frontend built.
 #[tauri::command]
-async fn send_notification(
-    app: AppHandle,
-    title: String,
-    body: String,
-    room_key: Option<String>,
-) -> Result<(), String> {
+async fn send_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
     let title: String = title.chars().take(80).collect();
     let body: String = body.chars().take(200).collect();
-    let room_key: Option<String> = room_key.map(|key| key.chars().take(300).collect());
-    notify_room(&app, &title, &body, room_key.as_deref());
+    notify(&app, &title, &body);
     Ok(())
 }
 
@@ -5712,21 +5357,21 @@ fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: 
         finite(x, SIDEBAR_WIDTH),
         finite(y, TOPBAR_HEIGHT),
         finite(width, 960.0),
-        finite(height, 747.0),
+        finite(height, 752.0),
     );
     let inner_w = finite(inner_w, 1280.0);
     let inner_h = finite(inner_h, 800.0);
     // x may legitimately be the rail width alone: a collapsed
     // column (wide) or a closed drawer (narrow) leaves only the
-    // 44px rail beside the page. The top bar (y) and the status
-    // strip (bottom) stay protected, plus the window edges.
+    // icon rail beside the page. The header (y) stays protected,
+    // plus the window edges.
     let x = x.clamp(0.0, (inner_w - 50.0).max(0.0));
     let y = y.clamp(TOPBAR_HEIGHT, (inner_h - 50.0).max(TOPBAR_HEIGHT));
     Bounds {
         x,
         y,
         width: width.clamp(50.0, (inner_w - x).max(50.0)),
-        height: height.clamp(50.0, (inner_h - y - STATUS_STRIP_HEIGHT).max(50.0)),
+        height: height.clamp(50.0, (inner_h - y).max(50.0)),
     }
 }
 
@@ -5786,16 +5431,15 @@ async fn set_auto_approve(
     account_id: String,
     enabled: bool,
     acknowledge_warning: bool,
-    smart: Option<bool>,
 ) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         };
         if enabled && !account.auto_approve.warned && !acknowledge_warning {
             return Err("auto-approve-warning-required".to_string());
@@ -5804,12 +5448,6 @@ async fn set_auto_approve(
             account.auto_approve.warned = true;
         }
         account.auto_approve.enabled = enabled;
-        if let Some(smart) = smart {
-            account.auto_approve.smart = smart && enabled;
-        }
-        if !enabled {
-            account.auto_approve.smart = false;
-        }
         store.save_state()?;
     }
     if !enabled {
@@ -5823,70 +5461,78 @@ async fn set_auto_approve(
     Ok(snapshot(&app))
 }
 
-/// Add one trust entry (site / category / chat) for an account,
-/// e.g. from a decision-inbox card. Waiting cards that just
-/// became trusted click immediately; money cards never do.
+/// Allow one waiting card the user just read, and remember it: the
+/// same request in this account no longer asks. `text` is the card text as it was shown: a card that
+/// changed since is refused, and the page checks it once more before
+/// the click. Returns only after the page confirmed the click.
 #[tauri::command]
-async fn trust_auto_approve(
+async fn allow_card(
     app: AppHandle,
     account_id: String,
-    kind: String,
-    value: String,
+    fingerprint: String,
+    text: String,
 ) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+    const MISSED: &str =
+        "Kartunya sudah berubah atau hilang, jadi tidak ditekan. Periksa di halaman Muse.";
+    if !auto_approve_gates_open(&app, &account_id) {
+        return Err("Akun ini sedang tidur, terkunci, atau belum tersambung.".to_string());
     }
-    let cleaned = autoapprove::sanitize_trust_value(&kind, &value)
-        .ok_or_else(|| "That trust value is not valid.".to_string())?;
-    {
+    let (sender, outcome) = tokio::sync::oneshot::channel();
+    let card = {
         let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
-            return Err("That account no longer exists.".to_string());
+        let mut pending = state.auto_approve_pending.lock().unwrap();
+        let Some(index) = pending
+            .iter()
+            .position(|p| p.account_id == account_id && p.fingerprint == fingerprint)
+        else {
+            return Err(MISSED.to_string());
         };
-        let list = account
-            .auto_approve
-            .trust_list_mut(&kind)
-            .ok_or_else(|| "Unknown trust kind.".to_string())?;
-        if !list.contains(&cleaned) {
-            if list.len() >= autoapprove::TRUST_CAP {
-                return Err("That trust list is full. Remove an entry first.".to_string());
-            }
-            list.push(cleaned);
+        if !pending[index].can_allow {
+            return Err("Kartu ini hanya bisa diputuskan di halaman Muse.".to_string());
         }
-        store.save_state()?;
-    }
-    refresh_auto_approve(&app, &account_id);
-    reevaluate_pending_auto_approve(&app, &account_id);
+        if !autoapprove::may_allow(&pending[index], &text) {
+            return Err(MISSED.to_string());
+        }
+        let card = pending.remove(index);
+        state.auto_approve_approved.lock().unwrap().insert(
+            (account_id, fingerprint),
+            ApprovedClick {
+                card: card.clone(),
+                matched_by: autoapprove::MatchedBy::You,
+                outcome: Some(sender),
+                expires: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            },
+        );
+        card
+    };
+    eval_auto_approve_click(&app, &card);
     emit_state(&app);
-    Ok(snapshot(&app))
+    match tokio::time::timeout(std::time::Duration::from_secs(8), outcome).await {
+        Ok(Ok(true)) => Ok(snapshot(&app)),
+        Ok(_) => Err(MISSED.to_string()),
+        Err(_) => Err("Halaman Muse belum menjawab. Periksa kartunya di halaman itu.".to_string()),
+    }
 }
 
-/// Remove one trust entry for an account.
+/// Forget one remembered card: that request asks again.
 #[tauri::command]
-async fn untrust_auto_approve(
+async fn forget_allowed_card(
     app: AppHandle,
     account_id: String,
-    kind: String,
-    value: String,
+    id: String,
 ) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         };
-        let list = account
-            .auto_approve
-            .trust_list_mut(&kind)
-            .ok_or_else(|| "Unknown trust kind.".to_string())?;
-        list.retain(|entry| entry != &value);
+        account.auto_approve.allowed.retain(|a| a.id != id);
         store.save_state()?;
     }
-    refresh_auto_approve(&app, &account_id);
     emit_state(&app);
     Ok(snapshot(&app))
 }
@@ -5895,7 +5541,7 @@ async fn untrust_auto_approve(
 #[tauri::command]
 async fn clear_auto_approve_log(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     {
         let state = app.state::<AppState>();
@@ -5952,9 +5598,9 @@ async fn set_view_bounds(
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    let (inner_w, inner_h) = app
-        .get_window("main")
-        .and_then(|w| {
+    let (inner_w, inner_h) = webview_room(&app)
+        .or_else(|| {
+            let w = app.get_window("main")?;
             let size = w.inner_size().ok()?;
             let scale = w.scale_factor().unwrap_or(1.0);
             Some((size.width as f64 / scale, size.height as f64 / scale))
@@ -5979,6 +5625,37 @@ async fn set_view_bounds(
     Ok(())
 }
 
+/// Try again on a page that failed or crashed. Works for any awake
+/// account, not only the open one. The route stays in charge: while
+/// it is blocked the page simply fails again.
+#[tauri::command]
+async fn retry_account_page(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
+    }
+    let account = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+            .ok_or_else(|| "Akun itu sudah tidak ada.".to_string())?
+    };
+    if account.sleeping {
+        return Err("Akun ini sedang tidur. Bangunkan dulu.".to_string());
+    }
+    if app.get_webview(&account_label(&account.id)).is_some() {
+        open_account_page(&app, &account.id, account_start_url(&account))?;
+    } else {
+        create_account_webview(&app, &account)?;
+        emit_state(&app);
+    }
+    Ok(snapshot(&app))
+}
+
 #[tauri::command]
 async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
     let (active_account, traffic_allowed) = {
@@ -5994,14 +5671,14 @@ async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
         (active, traffic_allowed)
     };
     let Some(account) = active_account else {
-        return Err("No account is selected yet.".to_string());
+        return Err("Belum ada akun yang dipilih.".to_string());
     };
     if account.sleeping {
-        return Err("This account is sleeping. Wake it first.".to_string());
+        return Err("Akun ini sedang tidur. Bangunkan dulu.".to_string());
     }
     if !traffic_allowed {
         return Err(
-            "Account pages are blocked until the route is verified. Use Try again or Use Direct."
+            "Halaman akun ditahan sampai koneksi terbukti aman. Coba lagi atau matikan VPN."
                 .to_string(),
         );
     }
@@ -6011,404 +5688,50 @@ async fn nav_action(app: AppHandle, action: String) -> Result<(), String> {
     show_active_account_webview(&app);
     let webview = app
         .get_webview(&account_label(&account.id))
-        .ok_or_else(|| "The account view is not ready yet. Try again in a moment.".to_string())?;
+        .ok_or_else(|| "Halaman akun belum siap. Coba lagi sebentar lagi.".to_string())?;
     match action.as_str() {
         "back" => {
             webview
                 .eval("history.back()")
-                .map_err(|e| format!("Could not go back: {e}"))?;
+                .map_err(|e| format!("Tidak bisa kembali: {e}"))?;
         }
         "forward" => {
             webview
                 .eval("history.forward()")
-                .map_err(|e| format!("Could not go forward: {e}"))?;
+                .map_err(|e| format!("Tidak bisa maju: {e}"))?;
         }
         "reload" => {
-            // Native reload first. If the webview reports an error,
-            // fall back to a JS reload; if that also fails, navigate
-            // to the current URL. A reload click must never silently
-            // do nothing (field report, Windows v0.1.3) — and the
-            // toast makes the action visible even when the SPA
+            // From inside the page, because a native reload does
+            // nothing on a page that never loaded (see
+            // isolation::reload_script). If the eval cannot be sent,
+            // open the address directly: a reload click must never
+            // silently do nothing (field report, Windows v0.1.3).
+            // The toast makes the action visible even when the SPA
             // restores the same-looking page.
-            if webview.reload().is_err() && webview.eval("location.reload()").is_err() {
-                let url = webview
-                    .url()
-                    .unwrap_or_else(|_| Url::parse(&home_url()).unwrap());
+            let start_url = account_start_url(&account);
+            let broken = app
+                .state::<AppState>()
+                .pages
+                .lock()
+                .unwrap()
+                .is_broken(&account.id);
+            if broken {
+                open_account_page(&app, &account.id, start_url)?;
+            } else if webview.eval(isolation::reload_script(&start_url)).is_err() {
                 webview
-                    .navigate(url)
-                    .map_err(|e| format!("Could not reload the account page: {e}"))?;
+                    .navigate(start_url)
+                    .map_err(|e| format!("Halaman akun tidak bisa dimuat ulang: {e}"))?;
             }
-            toast(&app, "Reloading the account page…");
+            toast(&app, "Memuat ulang halaman akun…");
         }
         "home" => {
             webview
                 .navigate(Url::parse(&home_url()).unwrap())
-                .map_err(|e| format!("Could not open muse.ai: {e}"))?;
+                .map_err(|e| format!("muse.ai tidak bisa dibuka: {e}"))?;
         }
         _ => {}
     }
     Ok(())
-}
-
-#[tauri::command]
-async fn broadcast_to_account(
-    app: AppHandle,
-    account_id: String,
-    text: String,
-) -> Result<(), String> {
-    if text.trim().is_empty() {
-        return Err("Message is empty.".into());
-    }
-    let (account, allowed) = {
-        let state = app.state::<AppState>();
-        let allowed =
-            state.machine.lock().unwrap().traffic_allowed() && !*state.locked.lock().unwrap();
-        let store = state.store.lock().unwrap();
-        (
-            store
-                .state
-                .accounts
-                .iter()
-                .find(|a| a.id == account_id)
-                .cloned(),
-            allowed,
-        )
-    };
-    let account = account.ok_or("That account no longer exists.")?;
-    if account.sleeping {
-        return Err("Account is sleeping.".into());
-    }
-    if !allowed {
-        return Err("Route is blocked (fail-closed).".into());
-    }
-    create_account_webview(&app, &account)?;
-    let webview = app
-        .get_webview(&account_label(&account.id))
-        .ok_or("Account view not ready.")?;
-    webview
-        .eval(extras::broadcast_script(&text))
-        .map_err(|e| format!("Could not deliver: {e}"))
-}
-
-/// Resolve one auto-invite page signal. The nonce must be
-/// pending for this exact account (bound by the webview closure
-/// in `create_account_webview`); anything else is ignored, so a
-/// page cannot forge another account's outcome.
-fn resolve_auto_invite_signal(
-    app: &AppHandle,
-    account_id: &str,
-    nonce: &str,
-    outcome: autoinvite::PageOutcome,
-) {
-    let state = app.state::<AppState>();
-    let sender = {
-        let mut pending = state.auto_invite_pending.lock().unwrap();
-        match pending.get(nonce) {
-            Some((bound_account, _)) if bound_account == account_id => {
-                pending.remove(nonce).map(|(_, sender)| sender)
-            }
-            _ => None,
-        }
-    };
-    if let Some(sender) = sender {
-        let _ = sender.send(outcome);
-    }
-}
-
-/// Gates that must all be open before an auto-invite may probe,
-/// navigate, or send: the account exists and is On (sleeping
-/// accounts are never woken for this), the app is unlocked, and
-/// route traffic is allowed (fail-closed). Returns the account
-/// clone, or the failure code for the per-account result.
-/// Re-checked at every step: an account can sleep, the app can
-/// lock, and the route can drop mid-flight.
-fn auto_invite_gate(app: &AppHandle, account_id: &str) -> Result<Account, &'static str> {
-    let state = app.state::<AppState>();
-    let account = {
-        let store = state.store.lock().unwrap();
-        store
-            .state
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .cloned()
-    }
-    .ok_or("account-gone")?;
-    if account.sleeping {
-        return Err("account-sleeping");
-    }
-    if *state.locked.lock().unwrap() {
-        return Err("app-locked");
-    }
-    if !state.machine.lock().unwrap().traffic_allowed() {
-        return Err("route-blocked");
-    }
-    Ok(account)
-}
-
-/// Eval one auto-invite script (built from a fresh nonce) into
-/// the account's webview and await its signal outcome. Eval
-/// success alone proves nothing; only the page's own report
-/// counts, and a timeout removes the pending entry so a late
-/// signal cannot resolve a later request.
-async fn auto_invite_eval(
-    app: &AppHandle,
-    account_id: &str,
-    build: impl FnOnce(&str) -> String,
-    timeout: std::time::Duration,
-) -> Result<autoinvite::PageOutcome, &'static str> {
-    let webview = app
-        .get_webview(&account_label(account_id))
-        .ok_or("webview-not-ready")?;
-    let nonce = uuid::Uuid::new_v4().to_string();
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    {
-        let state = app.state::<AppState>();
-        state
-            .auto_invite_pending
-            .lock()
-            .unwrap()
-            .insert(nonce.clone(), (account_id.to_string(), sender));
-    }
-    if webview.eval(build(&nonce)).is_err() {
-        let state = app.state::<AppState>();
-        state.auto_invite_pending.lock().unwrap().remove(&nonce);
-        return Err("page-not-responding");
-    }
-    match tokio::time::timeout(timeout, receiver).await {
-        Ok(Ok(outcome)) => Ok(outcome),
-        _ => {
-            let state = app.state::<AppState>();
-            state.auto_invite_pending.lock().unwrap().remove(&nonce);
-            Err("page-not-responding")
-        }
-    }
-}
-
-/// One auto-invite, end to end. Every failure is a per-account
-/// result with a machine code; the invite text is never logged
-/// or echoed. See autoinvite.rs for the safety shape.
-async fn auto_invite_inner(
-    app: &AppHandle,
-    target: &autoinvite::AutoInviteTarget,
-) -> autoinvite::AutoInviteResult {
-    use autoinvite::PageOutcome;
-    let account_id = target.account_id.as_str();
-    let fail = |code: &str| autoinvite::AutoInviteResult::fail(account_id, code);
-
-    if autoinvite::validate_invite_text(&target.text).is_err() {
-        return fail("invalid-invite");
-    }
-    let account = match auto_invite_gate(app, account_id) {
-        Ok(account) => account,
-        Err(code) => return fail(code),
-    };
-    // Awake accounts keep a permanent webview; create it if this
-    // is somehow the first touch. Sleeping was refused above, so
-    // this never resurrects a slept account.
-    if create_account_webview(app, &account).is_err() {
-        return fail("webview-not-ready");
-    }
-    let Some(webview) = app.get_webview(&account_label(account_id)) else {
-        return fail("webview-not-ready");
-    };
-    let Ok(current) = webview.url() else {
-        return fail("page-not-responding");
-    };
-    if looks_like_sign_in_url(current.as_str()) {
-        return fail("needs-sign-in");
-    }
-    if !is_account_page_url(&current) {
-        return fail("wrong-page");
-    }
-
-    // Probe the page the user left this account on BEFORE any
-    // navigation: an unsent draft there must neither be
-    // overwritten nor navigated away from. No-composer (settings
-    // page) falls through to the main-chat navigation + probe
-    // loop below, but a probe that never answers must NOT: the
-    // unread page may hold a draft, and navigating away from it
-    // could lose it. Fail honestly instead.
-    match auto_invite_eval(
-        app,
-        account_id,
-        |nonce| autoinvite::probe_script(nonce, &target.text),
-        std::time::Duration::from_secs(3),
-    )
-    .await
-    {
-        Ok(PageOutcome::HasDraft) => return fail("has-draft"),
-        Ok(PageOutcome::Busy) => return fail("busy"),
-        Ok(_) => {}
-        Err(_) => return fail("page-not-responding"),
-    }
-
-    // Navigate to the main chat if we are not already there.
-    // Home redirects to the main chat; the settled URL is
-    // /thread/main. Poll for it (redirects + SPA boot), with the
-    // gates re-checked while waiting.
-    let current = webview.url().unwrap_or(current);
-    if !autoinvite::is_main_chat_url(&current, test_home_active()) {
-        if let Err(code) = auto_invite_gate(app, account_id) {
-            return fail(code);
-        }
-        let Ok(home) = Url::parse(&home_url()) else {
-            return fail("navigation-failed");
-        };
-        if webview.navigate(home).is_err() {
-            return fail("navigation-failed");
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if let Err(code) = auto_invite_gate(app, account_id) {
-                return fail(code);
-            }
-            if let Ok(url) = webview.url() {
-                if looks_like_sign_in_url(url.as_str()) {
-                    return fail("needs-sign-in");
-                }
-                if autoinvite::is_main_chat_url(&url, test_home_active()) {
-                    break;
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                return fail("navigation-failed");
-            }
-        }
-    }
-
-    // Probe the main chat until its composer is ready. The SPA
-    // may lag the URL, so no-composer / probe timeout retry for
-    // a bounded window; a draft fails immediately.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-    let mut last_was_no_composer;
-    loop {
-        if let Err(code) = auto_invite_gate(app, account_id) {
-            return fail(code);
-        }
-        match auto_invite_eval(
-            app,
-            account_id,
-            |nonce| autoinvite::probe_script(nonce, &target.text),
-            std::time::Duration::from_millis(2500),
-        )
-        .await
-        {
-            Ok(PageOutcome::Ready) => break,
-            Ok(PageOutcome::HasDraft) => return fail("has-draft"),
-            Ok(PageOutcome::Busy) => return fail("busy"),
-            Ok(PageOutcome::NoComposer) => last_was_no_composer = true,
-            Ok(_) => last_was_no_composer = false,
-            Err(_) => last_was_no_composer = false,
-        }
-        if std::time::Instant::now() >= deadline {
-            return fail(if last_was_no_composer {
-                "no-composer"
-            } else {
-                "page-not-responding"
-            });
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    }
-
-    // Final gate check immediately before the send eval, then
-    // let the page fill, click, and verify (it re-checks the
-    // draft itself at fill and click time).
-    if let Err(code) = auto_invite_gate(app, account_id) {
-        return fail(code);
-    }
-    match auto_invite_eval(
-        app,
-        account_id,
-        |nonce| autoinvite::send_script(nonce, &target.text),
-        std::time::Duration::from_secs(12),
-    )
-    .await
-    {
-        Ok(PageOutcome::Sent) => {
-            // The composer cleared, but if the route dropped
-            // between click and verification the message may not
-            // have reached the server. Downgrade to honest
-            // not-verified rather than claim a send we cannot
-            // stand behind.
-            let state = app.state::<AppState>();
-            if state.machine.lock().unwrap().traffic_allowed() && !*state.locked.lock().unwrap() {
-                autoinvite::AutoInviteResult::sent(account_id)
-            } else {
-                fail("not-verified")
-            }
-        }
-        Ok(outcome) => fail(outcome.code()),
-        // Timeout: the click may or may not have happened. Never
-        // claim sent, and the shell must not auto-retry (that
-        // could double-send the invite).
-        Err(_) => fail("not-verified"),
-    }
-}
-
-/// Send app-made room invites into the main chat of each listed
-/// account, one at a time, returning one honest result per
-/// target in input order. Only On accounts are touched (never
-/// woken), only exact app-made setup text is accepted, drafts
-/// are never overwritten, and a blocked route fails closed.
-/// A repeated account in one batch, or an account already
-/// receiving an invite, fails that entry instead of
-/// double-sending.
-#[tauri::command]
-async fn auto_invite_to_accounts(
-    app: AppHandle,
-    targets: Vec<autoinvite::AutoInviteTarget>,
-) -> Result<Vec<autoinvite::AutoInviteResult>, String> {
-    if targets.is_empty() {
-        return Err("No account selected for auto-invite.".to_string());
-    }
-    if targets.len() > autoinvite::MAX_TARGETS {
-        return Err("Too many accounts in one auto-invite batch.".to_string());
-    }
-    let mut results = Vec::with_capacity(targets.len());
-    let mut seen = std::collections::HashSet::new();
-    let mut sent_any = false;
-    for target in &targets {
-        if !seen.insert(target.account_id.clone()) {
-            results.push(autoinvite::AutoInviteResult::fail(
-                &target.account_id,
-                "duplicate-target",
-            ));
-            continue;
-        }
-        // Per-account in-flight guard across overlapping calls
-        // (double-click): the second request fails as busy.
-        let state = app.state::<AppState>();
-        let claimed = state
-            .auto_invite_busy
-            .lock()
-            .unwrap()
-            .insert(target.account_id.clone());
-        if !claimed {
-            results.push(autoinvite::AutoInviteResult::fail(
-                &target.account_id,
-                "busy",
-            ));
-            continue;
-        }
-        if sent_any {
-            // Polite rate between accounts, like broadcast.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        sent_any = true;
-        let result = auto_invite_inner(&app, target).await;
-        {
-            let state = app.state::<AppState>();
-            state
-                .auto_invite_busy
-                .lock()
-                .unwrap()
-                .remove(&target.account_id);
-        }
-        results.push(result);
-    }
-    Ok(results)
 }
 
 #[tauri::command]
@@ -6418,7 +5741,7 @@ async fn find_in_page(app: AppHandle, query: String) -> Result<(), String> {
         let store = state.store.lock().unwrap();
         store.state.active_account_id.clone()
     }
-    .ok_or("No account is selected yet.")?;
+    .ok_or("Belum ada akun yang dipilih.")?;
     let webview = app
         .get_webview(&account_label(&active))
         .ok_or("Account view not ready.")?;
@@ -6439,7 +5762,7 @@ async fn ping_profile(app: AppHandle, profile_id: String) -> Result<u128, String
             .find(|p| p.id == profile_id)
             .cloned()
     }
-    .ok_or("That profile no longer exists.")?;
+    .ok_or("Profil itu sudah tidak ada.")?;
     extras::ping_endpoint(&profile.endpoint_host, profile.endpoint_port)
 }
 
@@ -6448,15 +5771,18 @@ async fn set_isolation(
     app: AppHandle,
     settings: isolation::IsolationSettings,
 ) -> Result<Snapshot, String> {
-    {
+    let changed = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
+        let before = current_effective(&store);
         store.state.isolation = settings.sanitized();
         store.save_state()?;
-    }
+        effective_values_changed(&before, &current_effective(&store))
+    };
     // Apply immediately: push the new config into loaded pages and
-    // reload so Intl/Date/navigator present the new values.
-    refresh_isolation(&app, true);
+    // reload so Intl/Date/navigator present the new values. Without a
+    // visible change a reload would only lose unsent text.
+    refresh_isolation(&app, changed);
     emit_state(&app);
     Ok(snapshot(&app))
 }
@@ -6473,18 +5799,18 @@ async fn set_media_permission(
     decision: String,
 ) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
-    let host = media::sanitize_host(&host).ok_or("Invalid site host.")?;
+    let host = media::sanitize_host(&host).ok_or("Alamat situs tidak sah.")?;
     let test_loopback = test_home_active() && matches!(host.as_str(), "127.0.0.1" | "localhost");
     if !media::valid_kind(&kind) || (!media::host_may_prompt(&host) && !test_loopback) {
-        return Err("That permission cannot be granted here.".to_string());
+        return Err("Izin itu tidak bisa diberikan untuk situs ini.".to_string());
     }
     {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         if !store.state.accounts.iter().any(|a| a.id == account_id) {
-            return Err("That account no longer exists.".to_string());
+            return Err("Akun itu sudah tidak ada.".to_string());
         }
     }
     match decision.as_str() {
@@ -6524,11 +5850,11 @@ async fn set_media_permission(
                 &kind,
                 stored,
             ) {
-                return Err("Could not store that permission.".to_string());
+                return Err("Izin itu tidak bisa disimpan.".to_string());
             }
             store.save_state()?;
         }
-        _ => return Err("Unknown permission decision.".to_string()),
+        _ => return Err("Pilihan izin tidak dikenali.".to_string()),
     }
     // Push the new script state (granted/denied/prompt) into pages
     // without reloading: the isolation script reads it live.
@@ -6608,7 +5934,7 @@ fn toggle_vpn(app: &AppHandle) {
         return;
     }
     // Decide inside the gate (see request_route_decided): two
-    // rapid hotkey/tray toggles must alternate, never both land
+    // rapid tray toggles must alternate, never both land
     // on Direct and leave the real IP exposed.
     let needs_profile = std::sync::Arc::new(std::sync::Mutex::new(false));
     let flag = needs_profile.clone();
@@ -6630,19 +5956,57 @@ fn toggle_vpn(app: &AppHandle) {
     });
     if *needs_profile.lock().unwrap() {
         show_main_window(app);
-        toast(
-            app,
-            "Import a WireGuard .conf profile first, then turn the VPN on.",
-        );
+        toast(app, "Belum ada profil VPN. Impor berkas .conf dulu.");
     }
 }
 
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
+        #[cfg(not(target_os = "linux"))]
         let _ = window.show();
+        // `window.show()` is GTK's show_all here: it would also show
+        // every account page that is meant to stay hidden, over the
+        // settings and even over the lock screen.
+        #[cfg(target_os = "linux")]
+        {
+            let window = window.clone();
+            let _ = app.run_on_main_thread(move || {
+                use gtk::prelude::WidgetExt;
+                if let Ok(gtk_window) = window.gtk_window() {
+                    gtk_window.show();
+                }
+            });
+        }
         let _ = window.set_focus();
     }
+}
+
+/// The user touched the app: restart the auto-lock countdown.
+fn note_activity(app: &AppHandle) {
+    *app.state::<AppState>().last_activity.lock().unwrap() = std::time::Instant::now();
+}
+
+/// Count real keyboard, mouse and touch input on a page as activity.
+/// Page traffic does not count: Muse keeps talking to its server on
+/// its own, so the app would never lock itself.
+#[cfg(target_os = "linux")]
+fn watch_input(app: &AppHandle, page: &impl gtk::prelude::IsA<gtk::Widget>) {
+    use gtk::{gdk::EventType, prelude::WidgetExt};
+    let app = app.clone();
+    page.connect_event(move |_, event| {
+        if matches!(
+            event.event_type(),
+            EventType::KeyPress
+                | EventType::ButtonPress
+                | EventType::MotionNotify
+                | EventType::Scroll
+                | EventType::TouchBegin
+        ) {
+            note_activity(&app);
+        }
+        gtk::glib::Propagation::Proceed
+    });
 }
 
 fn lock_app(app: &AppHandle) {
@@ -6668,60 +6032,21 @@ fn lock_app(app: &AppHandle) {
 #[tauri::command]
 async fn set_app_settings(
     app: AppHandle,
-    check_updates: bool,
     close_to_tray: bool,
-    hotkey: String,
     auto_lock_minutes: u32,
 ) -> Result<Snapshot, String> {
-    let hotkey = match hotkey.as_str() {
-        "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off" => hotkey,
-        _ => return Err("Unknown hotkey choice.".to_string()),
-    };
-    let auto_lock_minutes = match auto_lock_minutes {
-        0 | 1 | 5 | 15 | 30 | 60 => auto_lock_minutes,
-        _ => return Err("Unknown auto-lock interval.".to_string()),
-    };
-    // Register first: a conflict must be reported, not silently
-    // saved. On failure the previous hotkey is restored —
-    // register_hotkeys unregisters everything first, so a failed
-    // change used to leave no working hotkey at all.
-    let previous_hotkey = {
-        let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        store.state.hotkey.clone()
-    };
-    if let Err(e) = register_hotkeys(&app, &hotkey) {
-        let _ = register_hotkeys(&app, &previous_hotkey);
-        return Err(e);
+    if !matches!(auto_lock_minutes, 0 | 1 | 5 | 15 | 30 | 60) {
+        return Err("Pilihan waktu kunci otomatis tidak dikenal.".to_string());
     }
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        store.state.check_updates = check_updates;
         store.state.close_to_tray = close_to_tray;
-        store.state.hotkey = hotkey;
         store.state.auto_lock_minutes = auto_lock_minutes;
         store.save_state()?;
     }
     emit_state(&app);
     Ok(snapshot(&app))
-}
-
-fn register_hotkeys(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    let manager = app.global_shortcut();
-    let _ = manager.unregister_all();
-    let result = if hotkey != "off" {
-        manager.register(hotkey).map_err(|e| {
-            format!("Could not register hotkey {hotkey} (already used by another app?): {e}")
-        })
-    } else {
-        Ok(())
-    };
-    // Lock hotkey is always available when the lock is enabled,
-    // even when the main hotkey registration just failed.
-    let _ = manager.register("ctrl+alt+l");
-    result
 }
 
 #[tauri::command]
@@ -6731,38 +6056,38 @@ async fn set_lock_password(
     current_password: Option<String>,
 ) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
-    let mut store = state.store.lock().unwrap();
-    if store.state.lock_enabled {
-        let current = current_password.unwrap_or_default();
-        let hash = store.state.lock_hash.clone().unwrap_or_default();
-        if !lock::verify_password(&current, &hash) {
-            return Err("Current lock password is wrong.".to_string());
-        }
+    // The lock screen has its own way in, with a delay after wrong
+    // guesses (unlock_app).
+    if *state.locked.lock().unwrap() {
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
-    let disabling = new_password.is_none();
-    match new_password {
-        Some(password) => {
-            store.state.lock_hash = Some(lock::hash_password(&password)?);
-            store.state.lock_enabled = true;
+    let old_hash = {
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .lock_enabled
+            .then(|| store.state.lock_hash.clone().unwrap_or_default())
+    };
+    // Argon2 is slow on purpose: not on the async threads, and not
+    // while holding the store.
+    let new_hash = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(hash) = old_hash {
+            if !lock::verify_password(&current_password.unwrap_or_default(), &hash) {
+                return Err("Password kunci yang sekarang salah.".to_string());
+            }
         }
-        None => {
-            store.state.lock_enabled = false;
-            store.state.lock_hash = None;
+        new_password.as_deref().map(lock::hash_password).transpose()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    {
+        let mut store = state.store.lock().unwrap();
+        store.state.lock_enabled = new_hash.is_some();
+        if new_hash.is_none() {
             store.state.auto_lock_minutes = 0;
         }
-    }
-    store.save_state()?;
-    let pref = store.state.route.clone();
-    drop(store);
-    if disabling && *state.locked.lock().unwrap() {
-        // Disabling required the current password above, so it is
-        // an authenticated unlock too. Without this the app stayed
-        // locked with no hash left to verify against — permanently.
-        *state.locked.lock().unwrap() = false;
-        *state.last_activity.lock().unwrap() = std::time::Instant::now();
-        emit_state(&app);
-        request_route(app.clone(), pref);
-        return Ok(snapshot(&app));
+        store.state.lock_hash = new_hash;
+        store.save_state()?;
     }
     emit_state(&app);
     Ok(snapshot(&app))
@@ -6779,7 +6104,7 @@ async fn unlock_app(app: AppHandle, password: String) -> Result<Snapshot, String
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err("An unlock attempt is already in progress. Wait a moment.".to_string());
+        return Err("Password sebelumnya masih diperiksa. Tunggu sebentar.".to_string());
     }
     struct Guard;
     impl Drop for Guard {
@@ -6797,9 +6122,7 @@ async fn unlock_app(app: AppHandle, password: String) -> Result<Snapshot, String
     if let Some(until) = *state.lockout_until.lock().unwrap() {
         if std::time::Instant::now() < until {
             let secs = until.duration_since(std::time::Instant::now()).as_secs() + 1;
-            return Err(format!(
-                "Too many wrong attempts. Wait {secs}s and try again."
-            ));
+            return Err(format!("Tunggu {secs} detik sebelum mencoba lagi."));
         }
     }
     let hash = {
@@ -6821,17 +6144,23 @@ async fn unlock_app(app: AppHandle, password: String) -> Result<Snapshot, String
         let delay = lock::lockout_delay_secs(attempts);
         *state.lockout_until.lock().unwrap() =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(delay));
-        return Err(format!("Wrong password. Next try in {delay}s."));
+        return Err(format!("Password salah. Coba lagi dalam {delay} detik."));
     }
     *state.lock_attempts.lock().unwrap() = 0;
     *state.lockout_until.lock().unwrap() = None;
     *state.locked.lock().unwrap() = false;
-    *state.last_activity.lock().unwrap() = std::time::Instant::now();
+    note_activity(&app);
     let pref = {
         let store = state.store.lock().unwrap();
         store.state.route.clone()
     };
     emit_state(&app);
+    if state.download_cut_by_lock.swap(false, Ordering::SeqCst) {
+        toast(
+            &app,
+            "Unduhan terputus saat aplikasi terkunci. File yang belum lengkap sudah dihapus, coba unduh lagi.",
+        );
+    }
     // Re-verify the route before account traffic flows again.
     request_route(app.clone(), pref);
     Ok(snapshot(&app))
@@ -6843,11 +6172,30 @@ async fn lock_now(app: AppHandle) -> Result<Snapshot, String> {
     Ok(snapshot(&app))
 }
 
-#[tauri::command]
-async fn note_activity(app: AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    *state.last_activity.lock().unwrap() = std::time::Instant::now();
-    Ok(())
+/// Delete the browser data of an account that is gone for good.
+/// WebKit's network process shuts down a moment after the page is
+/// closed and can write part of the folder again, so look twice more.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn remove_account_folder(app: &AppHandle, account_id: &str) {
+    let dir = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.account_data_dir(account_id)
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    let (app, account_id) = (app.clone(), account_id.to_string());
+    tauri::async_runtime::spawn(async move {
+        for wait in [2, 13] {
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            // A restored backup can bring the same account back.
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            if store.state.accounts.iter().any(|a| a.id == account_id) {
+                return;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    });
 }
 
 /// Forgot the lock password: wipe app data. There is no recovery —
@@ -6870,12 +6218,7 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            let state = app.state::<AppState>();
-            let dir = {
-                let store = state.store.lock().unwrap();
-                store.account_data_dir(&account.id)
-            };
-            let _ = std::fs::remove_dir_all(dir);
+            remove_account_folder(&app, &account.id);
         }
     }
     {
@@ -6885,39 +6228,13 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
         }
         let mut store = state.store.lock().unwrap();
         store.reset()?;
-        let account = Account {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: "Account 1".to_string(),
-            profile_id: uuid::Uuid::new_v4().to_string(),
-            last_url: None,
-            email: None,
-            email_autofill: true,
-            last_active_at: None,
-            sleeping: false,
-            pinned: false,
-            auto_approve: autoapprove::AutoApproveConfig::default(),
-            folder_id: None,
-            weekly_used_pct: None,
-            additional_millions: None,
-        };
-        store.state.active_account_id = Some(account.id.clone());
-        store.state.accounts.push(account);
+        store.state.ensure_account();
         store.save_state()?;
     }
     *app.state::<AppState>().locked.lock().unwrap() = false;
     app.state::<AppState>().agent_radar.lock().unwrap().clear();
     clear_auto_approve_state(&app);
     close_auth_popups(&app);
-    // Reset state carries the default hotkey; re-register so the
-    // pre-reset shortcut does not keep working until restart.
-    {
-        let hotkey = {
-            let state = app.state::<AppState>();
-            let store = state.store.lock().unwrap();
-            store.state.hotkey.clone()
-        };
-        let _ = register_hotkeys(&app, &hotkey);
-    }
     emit_state(&app);
     // apply_route creates the fresh account webview once Direct is
     // in place; creating it here would load through the old route.
@@ -6931,8 +6248,11 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
 /// replaced (the helper relaunches Muse Deck afterwards).
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Result<(), String> {
+    if !update::UPDATES_ENABLED {
+        return Err(update::DISABLED_MESSAGE.to_string());
+    }
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     // One install at a time: concurrent clicks used to race two
     // downloads into the same temp file and launch two installers.
@@ -6963,6 +6283,13 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::UpdateInfo>, String> {
+    if !update::UPDATES_ENABLED {
+        return if manual {
+            Err(update::DISABLED_MESSAGE.to_string())
+        } else {
+            Ok(None)
+        };
+    }
     let (enabled, skipped) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -7023,12 +6350,12 @@ async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::Upd
 async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
     if *state.locked.lock().unwrap() {
-        return Err("Unlock Muse Deck first.".to_string());
+        return Err("Buka dulu kunci Muse-All-In-One.".to_string());
     }
     let phase = state.machine.lock().unwrap().phase;
     if !matches!(phase, Phase::Off | Phase::Connected) {
         return Err(
-            "The route is blocked right now, so the leak test page cannot load either (fail-closed). Connect or switch to Direct first."
+            "VPN belum tersambung, jadi halaman uji juga ikut diblokir. Sambungkan atau matikan VPN dulu."
                 .to_string(),
         );
     }
@@ -7037,9 +6364,7 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
         let eff = current_effective(&store);
         (
             match store.state.route.kind_label() {
-                "manual" => "manual proxy",
-                "xray" => "VLESS/VMess",
-                "ssh" => "SSH tunnel",
+                "manual" => "manual",
                 other => other,
             },
             state.direct_ip.lock().unwrap().clone().unwrap_or_default(),
@@ -7048,7 +6373,7 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
         )
     };
     let Some(active_id) = active_id else {
-        return Err("No account is selected yet.".to_string());
+        return Err("Belum ada akun yang dipilih.".to_string());
     };
     let account = {
         let store = state.store.lock().unwrap();
@@ -7078,10 +6403,10 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
     );
     let webview = app
         .get_webview(&account_label(&active_id))
-        .ok_or_else(|| "The account view is not ready yet.".to_string())?;
+        .ok_or_else(|| "Halaman akun belum siap.".to_string())?;
     webview
         .navigate(Url::parse(&url).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("Could not open the leak test: {e}"))?;
+        .map_err(|e| format!("Uji kebocoran tidak bisa dibuka: {e}"))?;
     // The isolation config lives in per-origin localStorage, and the
     // leak page is a fresh loopback origin that has never received it.
     // Push the current config into the page and reload once so the
@@ -7109,15 +6434,18 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
     }
     toast(
         &app,
-        "Leak test opened in the account pane. Use Back to return to Muse.",
+        "Uji kebocoran dibuka di halaman akun ini. Tekan Kembali untuk kembali ke Muse.",
     );
     Ok(snapshot(&app))
 }
 
 #[tauri::command]
-async fn export_backup(app: AppHandle, password: String) -> Result<Snapshot, String> {
+async fn export_backup(
+    app: AppHandle,
+    password: String,
+) -> Result<Option<backup::ExportReport>, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
     let (payload, skipped) = {
         let state = app.state::<AppState>();
@@ -7136,55 +6464,45 @@ async fn export_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
             skipped,
         )
     };
-    let text = backup::encrypt_backup(&payload, &password)?;
-    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let text =
+        tauri::async_runtime::spawn_blocking(move || backup::encrypt_backup(&payload, &password))
+            .await
+            .map_err(|e| e.to_string())??;
+    let (tx, rx) = std::sync::mpsc::channel::<Option<std::path::PathBuf>>();
     let mut builder = app
         .dialog()
         .file()
-        .set_title("Save encrypted Muse Deck backup")
-        .set_file_name("muse-deck-backup.json")
-        .add_filter("Muse Deck backup", &["json"]);
+        .set_title("Simpan cadangan Muse-All-In-One")
+        .set_file_name("cadangan-muse-all-in-one.json")
+        .add_filter("Cadangan Muse-All-In-One", &["json"]);
     if let Some(window) = app.get_window("main") {
         builder = builder.set_parent(&window);
     }
     builder.save_file(move |file| {
-        let path = file
-            .and_then(|f| f.into_path().ok())
-            .map(|p| p.to_string_lossy().to_string());
-        let _ = tx.send(path);
+        let _ = tx.send(file.and_then(|f| f.into_path().ok()));
     });
     let path = tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
         .await
         .map_err(|e| e.to_string())?;
     let Some(path) = path else {
-        return Err("Export cancelled.".to_string());
+        return Ok(None);
     };
-    std::fs::write(&path, text).map_err(|e| format!("Could not write the backup: {e}"))?;
-    if skipped > 0 {
-        toast(
-            &app,
-            &format!("Backup saved. Note: {skipped} stored item(s) could not be decrypted and were left out (re-import them first)."),
-        );
-    } else {
-        toast(
-            &app,
-            "Encrypted backup saved. Muse sign-in sessions are not included.",
-        );
-    }
-    Ok(snapshot(&app))
+    // Atomic: a full disk must not destroy the backup it replaces.
+    store::atomic_write(&path, &text).map_err(|e| format!("Cadangan tidak bisa disimpan: {e}"))?;
+    Ok(Some(backup::ExportReport {
+        path: path.to_string_lossy().to_string(),
+        skipped_secrets: skipped,
+    }))
 }
 
 #[tauri::command]
-async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
+async fn pick_backup_file(app: AppHandle) -> Result<Option<String>, String> {
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     let mut builder = app
         .dialog()
         .file()
-        .set_title("Choose a Muse Deck backup")
-        .add_filter("Muse Deck backup", &["json"]);
+        .set_title("Pilih cadangan Muse-All-In-One")
+        .add_filter("Cadangan Muse-All-In-One", &["json"]);
     if let Some(window) = app.get_window("main") {
         builder = builder.set_parent(&window);
     }
@@ -7194,51 +6512,38 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
             .map(|p| p.to_string_lossy().to_string());
         let _ = tx.send(path);
     });
-    let path = tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
         .await
-        .map_err(|e| e.to_string())?;
-    let Some(path) = path else {
-        return Err("Import cancelled.".to_string());
-    };
-    let text = read_text_capped(&path, 16 * 1024 * 1024)
-        .map_err(|e| format!("Could not read that file: {e}"))?
-        .ok_or_else(|| "That file is too large to be a Muse Deck backup.".to_string())?;
-    let mut payload = backup::decrypt_backup(&text, &password)?;
-    backup::validate_payload(&mut payload)?;
-    // Validate every profile config before touching current data.
-    for profile in &payload.state.profiles {
-        let Some(conf) = payload.vault_entries.get(&profile.id) else {
-            return Err(format!(
-                "Backup is incomplete: profile \u{201c}{}\u{201d} has no stored config. Nothing was changed.",
-                profile.name
-            ));
-        };
-        wgconf::parse_wireguard_conf(conf).map_err(|e| {
-            format!(
-                "Backup profile \u{201c}{}\u{201d} is invalid: {}. Nothing was changed.",
-                profile.name, e.0
-            )
-        })?;
+        .map_err(|e| format!("Jendela pilih berkas gagal dibuka: {e}"))
+}
+
+/// What a backup holds and what restoring it would delete. Changes
+/// nothing.
+#[tauri::command]
+async fn read_backup(
+    app: AppHandle,
+    path: String,
+    password: String,
+) -> Result<backup::BackupSummary, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
-    for profile in &payload.state.alt_profiles {
-        let Some(secret) = payload.vault_entries.get(&profile.id) else {
-            return Err(format!(
-                "Backup is incomplete: profile \u{201c}{}\u{201d} has no stored login. Nothing was changed.",
-                profile.name
-            ));
-        };
-        let valid = if profile.kind == "ssh" {
-            serde_json::from_str::<sshroute::SshSecret>(secret).is_ok()
-        } else {
-            altroute::parse_link(secret, "en").is_ok()
-        };
-        if !valid {
-            return Err(format!(
-                "Backup profile \u{201c}{}\u{201d} is invalid. Nothing was changed.",
-                profile.name
-            ));
-        }
+    let payload = tauri::async_runtime::spawn_blocking(move || backup::open(&path, &password))
+        .await
+        .map_err(|e| e.to_string())??;
+    let state = app.state::<AppState>();
+    let store = state.store.lock().unwrap();
+    Ok(backup::summary(&payload, &store.state.accounts))
+}
+
+#[tauri::command]
+async fn import_backup(app: AppHandle, path: String, password: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse-All-In-One sedang terkunci.".to_string());
     }
+    let payload = tauri::async_runtime::spawn_blocking(move || backup::open(&path, &password))
+        .await
+        .map_err(|e| e.to_string())??;
     let old_accounts = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -7252,35 +6557,22 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
     let persisted = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        // Keep this machine's lock settings; the backup carries none.
+        // Keep this machine's lock and download folder; the backup
+        // carries neither.
         let lock_enabled = store.state.lock_enabled;
         let lock_hash = store.state.lock_hash.clone();
         let auto_lock = store.state.auto_lock_minutes;
+        let download_dir = store.state.download_dir.clone();
         store.state = payload.state;
-        if store.state.accounts.is_empty() {
-            // Same as first run / reset: never land on a zero-account
-            // app with a permanent "Preparing…" placeholder.
-            let account = Account {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: "Account 1".to_string(),
-                profile_id: uuid::Uuid::new_v4().to_string(),
-                last_url: None,
-                email: None,
-                email_autofill: true,
-                last_active_at: None,
-                sleeping: false,
-                pinned: false,
-                auto_approve: autoapprove::AutoApproveConfig::default(),
-                folder_id: None,
-                weekly_used_pct: None,
-                additional_millions: None,
-            };
-            store.state.active_account_id = Some(account.id.clone());
-            store.state.accounts.push(account);
-        }
+        // Same as first run / reset: never land on a zero-account app
+        // with a permanent "Preparing…" placeholder.
+        store.state.ensure_account();
+        store.state.fill_account_colors();
+        store.state.max_awake_accounts = awake::clamp(store.state.max_awake_accounts);
         store.state.lock_enabled = lock_enabled;
         store.state.lock_hash = lock_hash;
         store.state.auto_lock_minutes = auto_lock;
+        store.state.download_dir = download_dir;
         store
             .replace_vault_entries(&payload.vault_entries)
             .and_then(|()| store.save_state())
@@ -7292,6 +6584,9 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
     for account in &old_accounts {
         refresh_auto_approve(&app, &account.id);
     }
+    // Imported accounts all arrive awake; the limit applies here too.
+    // An error is reported below, after the route has been blocked.
+    let limited = enforce_awake_limit(&app);
     // Close webviews of accounts that no longer exist, create the rest.
     let new_ids: Vec<String> = {
         let state = app.state::<AppState>();
@@ -7303,25 +6598,29 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
             if let Some(webview) = app.get_webview(&account_label(&account.id)) {
                 let _ = webview.close();
             }
+            app.state::<AppState>()
+                .pages
+                .lock()
+                .unwrap()
+                .forget(&account.id);
+            // The account is gone for good, so its sign-in must not
+            // stay on disk where nobody can see or delete it.
+            if persisted.is_ok() {
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                let _ = app.remove_profile(profile_bytes(account)).await;
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                remove_account_folder(&app, &account.id);
+            }
         }
     }
     close_auth_popups(&app);
-    // Imported hotkey/zoom must take effect now, not at next restart:
-    // existing webviews keep their old zoom and the OS keeps the old
-    // shortcut registration otherwise.
+    // Imported zoom must take effect now, not at next restart.
     {
-        let (hotkey, zoom, accounts) = {
+        let (zoom, accounts) = {
             let state = app.state::<AppState>();
             let store = state.store.lock().unwrap();
-            (
-                store.state.hotkey.clone(),
-                store.state.zoom,
-                store.state.accounts.clone(),
-            )
+            (store.state.zoom, store.state.accounts.clone())
         };
-        if let Err(e) = register_hotkeys(&app, &hotkey) {
-            toast(&app, &e);
-        }
         for account in &accounts {
             if let Some(webview) = app.get_webview(&account_label(&account.id)) {
                 let _ = webview.set_zoom(zoom);
@@ -7337,10 +6636,7 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
     request_route(app.clone(), imported_route);
     emit_state(&app);
     persisted?;
-    toast(
-        &app,
-        "Backup imported. Muse sign-in sessions are not part of a backup, so sign in again on each account.",
-    );
+    limited?;
     Ok(snapshot(&app))
 }
 
@@ -7353,8 +6649,8 @@ async fn pick_conf_file(app: AppHandle) -> Result<Option<String>, String> {
     let mut builder = app
         .dialog()
         .file()
-        .set_title("Choose a WireGuard .conf file")
-        .add_filter("WireGuard config", &["conf", "txt"]);
+        .set_title("Pilih berkas WireGuard (.conf)")
+        .add_filter("Profil WireGuard", &["conf", "txt"]);
     if let Some(window) = app.get_window("main") {
         builder = builder.set_parent(&window);
     }
@@ -7366,7 +6662,7 @@ async fn pick_conf_file(app: AppHandle) -> Result<Option<String>, String> {
     });
     tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
         .await
-        .map_err(|e| format!("File picker failed: {e}"))
+        .map_err(|e| format!("Jendela pilih berkas gagal dibuka: {e}"))
 }
 
 #[tauri::command]
@@ -7381,6 +6677,10 @@ async fn open_external(url: String) -> Result<(), String> {
 // ------------------------------------------------------------------- setup
 
 const MAX_AUTO_RECONNECTS: u32 = 3;
+
+/// Opening words of the reconnect notice. `apply_route` reads them back
+/// to know that an attempt belongs to an automatic reconnect.
+const RECONNECTING: &str = "Menyambung lagi";
 
 /// A confirmed route drop: block everything first (fail-closed), then
 /// either auto-reconnect with backoff or land in an honest Failed
@@ -7401,8 +6701,8 @@ fn handle_route_drop(app: &AppHandle, reason: &str, generation: u64) {
     let outcome = state.route_gate.run_if_current(generation, || {
         notify(
             app,
-            "Muse Deck \u{2014} route dropped",
-            "Account traffic is blocked (fail-closed) while Muse Deck reconnects.",
+            "Muse-All-In-One: VPN terputus",
+            "Koneksi akun ditahan selama aplikasi menyambung lagi.",
         );
         taken_engine = state.engine.lock().unwrap().take();
         state.forwarder.set_mode(Upstream::Blocked);
@@ -7424,7 +6724,7 @@ fn handle_route_drop(app: &AppHandle, reason: &str, generation: u64) {
             set_message(
                 app,
                 Some(format!(
-                    "{reason} Automatic reconnect gave up after {MAX_AUTO_RECONNECTS} attempts. Account traffic stays blocked so nothing leaks on your real IP. Try again or switch to Direct."
+                    "{reason} Sudah dicoba {MAX_AUTO_RECONNECTS} kali dan belum tersambung. Koneksi akun tetap ditahan supaya IP aslimu tidak terlihat. Coba lagi atau matikan VPN."
                 )),
             );
             emit_state(app);
@@ -7457,7 +6757,7 @@ fn schedule_auto_reconnect(app: &AppHandle, pref: &RoutePref, reason: &str) -> b
     set_message(
         app,
         Some(format!(
-            "Reconnecting automatically (attempt {attempt} of {MAX_AUTO_RECONNECTS})… {reason} Account traffic stays blocked until the new IP is verified."
+            "{RECONNECTING} (percobaan {attempt} dari {MAX_AUTO_RECONNECTS})… {reason} Koneksi akun ditahan sampai IP baru terbukti."
         )),
     );
     emit_state(app);
@@ -7514,27 +6814,14 @@ fn monitor_loop(app: AppHandle) {
             {
                 emit_state(&app);
             }
-            // Auto-lock after idle minutes (shell activity, account
-            // page traffic through the forwarder, or URL changes all
-            // count as activity via last_activity/forwarder stamps).
+            // Auto-lock after minutes without input (watch_input).
             {
                 let (enabled, minutes) = {
                     let store = state.store.lock().unwrap();
                     (store.state.lock_enabled, store.state.auto_lock_minutes)
                 };
                 if enabled && minutes > 0 && !*state.locked.lock().unwrap() {
-                    let shell_idle = state.last_activity.lock().unwrap().elapsed().as_secs();
-                    let now_epoch = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let traffic_idle =
-                        now_epoch.saturating_sub(state.forwarder.last_activity_epoch());
-                    let idle = shell_idle.min(if state.forwarder.last_activity_epoch() == 0 {
-                        u64::MAX
-                    } else {
-                        traffic_idle
-                    });
+                    let idle = state.last_activity.lock().unwrap().elapsed().as_secs();
                     if idle >= u64::from(minutes) * 60 {
                         lock_app(&app);
                     }
@@ -7570,7 +6857,7 @@ fn monitor_loop(app: AppHandle) {
                 if has_tunnel && process_exited {
                     let _ = health.observe_process_exited();
                     reverify.reset();
-                    handle_route_drop(&app, "The route engine stopped.", generation);
+                    handle_route_drop(&app, "Mesin VPN berhenti.", generation);
                     continue;
                 }
                 if has_tunnel && health.observe_pong(pong_ready) == HealthAction::CrossCheck {
@@ -7596,7 +6883,7 @@ fn monitor_loop(app: AppHandle) {
                             }
                             handle_route_drop(
                                 &app,
-                                "The public IP is back on your real connection, so the route is no longer carrying traffic.",
+                                "IP publik kembali ke koneksi aslimu, jadi VPN sudah tidak dipakai.",
                                 generation,
                             );
                             continue;
@@ -7607,7 +6894,7 @@ fn monitor_loop(app: AppHandle) {
                             }
                             handle_route_drop(
                                 &app,
-                                "The VPN tunnel stopped answering (no ICMP pong and no traffic through it).",
+                                "VPN tidak menjawab lagi dan tidak ada lalu lintas yang lewat.",
                                 generation,
                             );
                             continue;
@@ -7645,7 +6932,7 @@ fn monitor_loop(app: AppHandle) {
                         HealthAction::Drop => {
                             handle_route_drop(
                                 &app,
-                                "The public IP is back on your real connection, so the route is no longer carrying traffic.",
+                                "IP publik kembali ke koneksi aslimu, jadi VPN sudah tidak dipakai.",
                                 generation,
                             );
                             continue;
@@ -7665,7 +6952,7 @@ fn monitor_loop(app: AppHandle) {
                                         {
                                             handle_route_drop(
                                                 &app,
-                                                "The public IP is back on your real connection, so the route is no longer carrying traffic.",
+                                                "IP publik kembali ke koneksi aslimu, jadi VPN sudah tidak dipakai.",
                                                 generation,
                                             );
                                             continue;
@@ -7711,7 +6998,7 @@ fn monitor_loop(app: AppHandle) {
                                 if tunnel_dead {
                                     handle_route_drop(
                                         &app,
-                                        "The route stopped answering (exit-IP checks keep failing and the tunnel looks dead).",
+                                        "Koneksi tidak menjawab lagi (pemeriksaan IP terus gagal).",
                                         generation,
                                     );
                                     continue;
@@ -7760,6 +7047,52 @@ fn monitor_loop(app: AppHandle) {
     });
 }
 
+/// The measured room for webviews, once GTK has laid the window out.
+/// None on other platforms, where the inner size is already right.
+fn webview_room(app: &AppHandle) -> Option<(f64, f64)> {
+    #[cfg(target_os = "linux")]
+    return *app.state::<AppState>().webview_room.lock().unwrap();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Measure the webview room on every layout pass and refit when it
+/// changes. Field bug: on GNOME Wayland the shell was one title bar
+/// taller than the window, so the last row of the account menu
+/// ("Delete") sat below the screen and could not be clicked.
+#[cfg(target_os = "linux")]
+fn track_webview_room(app: &AppHandle, window: &tauri::window::Window) {
+    use gtk::prelude::*;
+    let Ok(vbox) = window.default_vbox() else {
+        return;
+    };
+    let app = app.clone();
+    let window = window.clone();
+    vbox.connect_size_allocate(move |_, allocation| {
+        // GTK reports 1x1 before the first real layout.
+        if allocation.width() <= 1 || allocation.height() <= 1 {
+            return;
+        }
+        let room = Some((allocation.width() as f64, allocation.height() as f64));
+        {
+            let state = app.state::<AppState>();
+            let mut stored = state.webview_room.lock().unwrap();
+            if *stored == room {
+                return;
+            }
+            *stored = room;
+        }
+        // GTK drops a resize requested during a layout pass, so the
+        // refit has to run right after this one.
+        let app = app.clone();
+        let window = window.clone();
+        gtk::glib::idle_add_local_once(move || fit_shell(&app, &window));
+    });
+}
+
 /// Keep the shell webview exactly the window's client size. Do not rely
 /// on auto_resize alone: if the shell viewport stays at its initial
 /// 1280x800 while the window is smaller, CSS viewport units and fixed
@@ -7767,12 +7100,16 @@ fn monitor_loop(app: AppHandle) {
 /// visible, and modal footers render below the window (field bug,
 /// Windows v0.1.2). Explicitly refit on every resize/scale change.
 fn fit_shell(app: &AppHandle, window: &tauri::window::Window) {
-    // Physical pixels, no scale-factor arithmetic: converting through
-    // LogicalSize shrank the shell below the window on Linux when the
-    // reported scale factor disagreed with the webview's.
-    if let Ok(size) = window.inner_size() {
-        if let Some(shell) = app.get_webview("shell") {
-            let _ = shell.set_position(tauri::PhysicalPosition::new(0, 0));
+    if let Some(shell) = app.get_webview("shell") {
+        let _ = shell.set_position(tauri::PhysicalPosition::new(0, 0));
+        if let Some((width, height)) = webview_room(app) {
+            // GTK already measures in logical pixels, no conversion.
+            let _ = shell.set_size(LogicalSize::new(width, height));
+        } else if let Ok(size) = window.inner_size() {
+            // Physical pixels, no scale-factor arithmetic: converting
+            // through LogicalSize shrank the shell below the window
+            // when the reported scale factor disagreed with the
+            // webview's.
             let _ = shell.set_size(size);
         }
     }
@@ -7788,30 +7125,11 @@ pub fn run() {
         // instead of opening a rival copy that would clobber
         // state.json/vault.json on its next save.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, event| {
-                    use tauri_plugin_global_shortcut::ShortcutState;
-                    if event.state() != ShortcutState::Pressed {
-                        return;
-                    }
-                    if shortcut.key == tauri_plugin_global_shortcut::Code::KeyL {
-                        lock_app(app);
-                    } else {
-                        toggle_vpn(app);
-                    }
-                })
-                .build(),
-        )
         .setup(|app| {
             // Startup diagnostics: any panel/webview failure below is
             // written to startup-error.txt in the data folder and the
@@ -7819,7 +7137,7 @@ pub fn run() {
             let data_dir = match app.path().app_data_dir() {
                 Ok(dir) => dir,
                 Err(e) => {
-                    let fallback = std::env::temp_dir().join("muse-deck");
+                    let fallback = std::env::temp_dir().join("muse-all-in-one");
                     diag::write_startup_error(
                         &fallback,
                         env!("CARGO_PKG_VERSION"),
@@ -7835,29 +7153,14 @@ pub fn run() {
             // Engine configs a crash left behind contain credentials;
             // clear them before any new route starts.
             tunnel::cleanup_stale_configs(&store.runtime_dir());
-            if store.state.accounts.is_empty() {
-                let account = Account {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name: "Account 1".to_string(),
-                    profile_id: uuid::Uuid::new_v4().to_string(),
-                    last_url: None,
-                    email: None,
-                    email_autofill: true,
-                    last_active_at: None,
-                    sleeping: false,
-                    pinned: false,
-                    auto_approve: autoapprove::AutoApproveConfig::default(),
-                    folder_id: None,
-                    weekly_used_pct: None,
-                    additional_millions: None,
-                };
-                store.state.active_account_id = Some(account.id.clone());
-                store.state.accounts.push(account);
+            if store.state.ensure_account() {
                 let _ = store.save_state();
             }
+            store.state.fill_account_colors();
+            // Older data may have more running accounts than the limit.
+            let _ = awake::trim(&mut store.state, &std::collections::HashSet::new());
             let initial_route = store.state.route.clone();
             let start_locked = store.state.lock_enabled && store.state.lock_hash.is_some();
-            let initial_hotkey = store.state.hotkey.clone();
             let initial_ui_lang = ui_lang(&store);
             // The forwarder starts Blocked; the restored route must be
             // verified before any account traffic flows.
@@ -7894,6 +7197,11 @@ pub fn run() {
                     isolation::effective(&store.state.isolation, &store.state.route, selected);
                 windows_browser_args(&forwarder.proxy_url(), eff.language.as_deref())
             };
+            #[cfg(target_os = "linux")]
+            {
+                page_privacy::set_language(current_effective(&store).language);
+                page_privacy::install();
+            }
             app.manage(AppState {
                 store: Mutex::new(store),
                 machine: Mutex::new(machine),
@@ -7906,32 +7214,32 @@ pub fn run() {
                 route_gate: route::RouteGate::new(),
                 forwarder: forwarder.clone(),
                 modal_open: Mutex::new(false),
+                #[cfg(target_os = "linux")]
+                webview_room: Mutex::new(None),
                 reconnect_attempts: Mutex::new(0),
                 leak_port,
                 locked: Mutex::new(start_locked),
                 lock_attempts: Mutex::new(0),
                 lockout_until: Mutex::new(None),
+                download_cut_by_lock: std::sync::atomic::AtomicBool::new(false),
                 last_activity: Mutex::new(std::time::Instant::now()),
                 media_once: Mutex::new(std::collections::HashMap::new()),
                 media_prompted: Mutex::new(std::collections::HashMap::new()),
                 agent_radar: Mutex::new(radar::Tracker::default()),
+                pages: Mutex::new(pages::Tracker::default()),
                 auto_approve_pending: Mutex::new(Vec::new()),
                 auto_approve_clicked: Mutex::new(std::collections::HashSet::new()),
                 auto_approve_approved: Mutex::new(std::collections::HashMap::new()),
                 last_applied_route_kind: Mutex::new(None),
                 new_chat_tracking: Mutex::new(None),
-                room_notification_targets: Mutex::new(std::collections::HashMap::new()),
-                room_notification_seq: AtomicU64::new(0),
-                auto_invite_pending: Mutex::new(std::collections::HashMap::new()),
-                auto_invite_busy: Mutex::new(std::collections::HashSet::new()),
                 #[cfg(target_os = "windows")]
                 browser_args: browser_args.clone(),
             });
 
             let window = match WindowBuilder::new(app, "main")
-                .title("Muse Deck")
+                .title("Muse-All-In-One")
                 .inner_size(1280.0, 800.0)
-                .min_inner_size(380.0, 520.0)
+                .min_inner_size(900.0, 600.0)
                 .build()
             {
                 Ok(window) => window,
@@ -7981,11 +7289,17 @@ pub fn run() {
                 }
                 shell = shell.additional_browser_args(&browser_args);
             }
-            if let Err(e) = window.add_child(
+            let shell = window.add_child(
                 shell,
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(1280.0, 800.0),
-            ) {
+            );
+            #[cfg(target_os = "linux")]
+            if let Ok(shell) = &shell {
+                let app = app.handle().clone();
+                let _ = shell.with_webview(move |platform| watch_input(&app, &platform.inner()));
+            }
+            if let Err(e) = shell {
                 // Most often a missing/broken WebView2 runtime on
                 // Windows. The installer ships the bootstrapper;
                 // this file is what support asks for first.
@@ -8001,6 +7315,8 @@ pub fn run() {
             // refit explicitly on resize and DPI change instead of
             // trusting auto_resize proportions (see fit_shell).
             fit_shell(app.handle(), &window);
+            #[cfg(target_os = "linux")]
+            track_webview_room(app.handle(), &window);
             {
                 let app_handle = app.handle().clone();
                 let window_clone = window.clone();
@@ -8043,7 +7359,7 @@ pub fn run() {
                 set_message(
                     app.handle(),
                     Some(format!(
-                        "{e} Details were written to {} — attach that file when reporting this.",
+                        "{e} Rinciannya disimpan di {}.",
                         diag::startup_error_path(&diag_dir).display()
                     )),
                 );
@@ -8057,7 +7373,7 @@ pub fn run() {
                 if let Some(menu) = build_tray_menu(app.handle(), initial_ui_lang) {
                     let mut tray = TrayIconBuilder::with_id("main")
                         .menu(&menu)
-                        .tooltip("Muse Deck")
+                        .tooltip("Muse-All-In-One")
                         .on_menu_event(|app, event| match event.id().as_ref() {
                             "show" => show_main_window(app),
                             "toggle-vpn" => toggle_vpn(app),
@@ -8073,30 +7389,14 @@ pub fn run() {
                     }
                 }
             }
-            if let Err(e) = register_hotkeys(app.handle(), &initial_hotkey) {
-                set_message(app.handle(), Some(e));
-            }
 
-            // Room-notification clicks: focus the window and tell the
-            // shell which room to open. Notifications without a room
-            // target (route/update/download) just focus the app.
+            // A notification click focuses the app.
             {
                 use tauri_plugin_notification::NotificationExt;
                 let app_handle = app.handle().clone();
-                let _ = app.notification().on_action(move |action| {
-                    show_main_window(&app_handle);
-                    let id = action
-                        .notification()
-                        .and_then(|notification| notification.extra().get("roomNotificationId"))
-                        .and_then(|value| value.as_u64());
-                    if let Some(id) = id {
-                        let state = app_handle.state::<AppState>();
-                        let room_key = state.room_notification_targets.lock().unwrap().remove(&id);
-                        if let Some(room_key) = room_key {
-                            let _ = app_handle.emit("room-notification-open", room_key);
-                        }
-                    }
-                });
+                let _ = app
+                    .notification()
+                    .on_action(move |_| show_main_window(&app_handle));
             }
 
             monitor_loop(app.handle().clone());
@@ -8111,7 +7411,9 @@ pub fn run() {
             check_ip,
             add_account,
             switch_account,
+            view_account,
             set_account_sleeping,
+            set_max_awake_accounts,
             clean_up,
             rename_account,
             delete_account,
@@ -8122,21 +7424,11 @@ pub fn run() {
             rename_profile,
             delete_profile,
             set_manual_password,
-            import_alt_link,
-            save_ssh_profile,
-            delete_alt_profile,
-            reset_ssh_host_key,
-            pick_ssh_key_file,
             set_account_email,
             clear_account_data,
             skip_update_version,
             report_startup_error,
-            import_cookie,
-            apply_stored_cookie,
-            remove_stored_cookie,
             pick_download_dir,
-            pick_room_save_path,
-            write_room_saved_file,
             set_download_dir,
             set_notification_settings,
             send_notification,
@@ -8172,15 +7464,14 @@ pub fn run() {
             cancel_new_side_chat,
             restore_organize,
             set_auto_approve,
-            trust_auto_approve,
-            untrust_auto_approve,
+            allow_card,
+            forget_allowed_card,
             clear_auto_approve_log,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,
             nav_action,
-            broadcast_to_account,
-            auto_invite_to_accounts,
+            retry_account_page,
             find_in_page,
             ping_profile,
             set_isolation,
@@ -8193,16 +7484,17 @@ pub fn run() {
             set_lock_password,
             unlock_app,
             lock_now,
-            note_activity,
             reset_app_data,
             check_update,
             install_update,
             open_leak_test,
             export_backup,
+            pick_backup_file,
+            read_backup,
             import_backup,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Muse Deck")
+        .expect("error while building Muse-All-In-One")
         .run(|app, event| {
             // Every graceful exit path lands here: last window
             // closed, tray Quit (app.exit), OS shutdown. Stop the
@@ -8236,18 +7528,18 @@ mod tests {
         assert_eq!(b.x, 0.0);
         assert_eq!(b.y, TOPBAR_HEIGHT);
         assert_eq!(b.x + b.width, 1280.0);
-        assert_eq!(b.y + b.height, 800.0 - STATUS_STRIP_HEIGHT);
+        assert_eq!(b.y + b.height, 800.0);
         // A correct rect passes through unchanged.
-        let b = clamp_bounds(244.0, 36.0, 1036.0, 742.0, 1280.0, 800.0);
-        assert_eq!((b.x, b.y, b.width, b.height), (244.0, 36.0, 1036.0, 742.0));
+        let b = clamp_bounds(316.0, 48.0, 964.0, 752.0, 1280.0, 800.0);
+        assert_eq!((b.x, b.y, b.width, b.height), (316.0, 48.0, 964.0, 752.0));
         // Minimum window.
-        let b = clamp_bounds(244.0, 36.0, 656.0, 542.0, 900.0, 600.0);
+        let b = clamp_bounds(124.0, 48.0, 776.0, 552.0, 900.0, 600.0);
         assert_eq!(b.x + b.width, 900.0);
-        assert_eq!(b.y + b.height, 600.0 - STATUS_STRIP_HEIGHT);
-        // Narrow phone-like window, drawer closed: rail + page.
-        let b = clamp_bounds(44.0, 36.0, 376.0, 695.0, 420.0, 753.0);
+        assert_eq!(b.y + b.height, 600.0);
+        // Smaller than the minimum window still stays inside.
+        let b = clamp_bounds(44.0, 36.0, 376.0, 717.0, 420.0, 753.0);
         assert_eq!((b.x, b.width), (44.0, 376.0));
-        assert_eq!(b.y + b.height, 753.0 - STATUS_STRIP_HEIGHT);
+        assert_eq!(b.y + b.height, 753.0);
     }
 
     #[test]
@@ -8314,7 +7606,6 @@ mod tests {
             auto_lock_minutes: 7,
             zoom: f64::NAN,
             theme: "neon".into(),
-            hotkey: "ctrl+alt+delete".into(),
             ui_language: Some("fr".into()),
             active_account_id: Some("ghost".into()),
             selected_profile_id: Some("ghost".into()),
@@ -8325,37 +7616,21 @@ mod tests {
         assert_eq!(state.auto_lock_minutes, 0);
         assert_eq!(state.zoom, 1.0);
         assert_eq!(state.theme, "auto");
-        assert_eq!(state.hotkey, "ctrl+alt+v");
         assert!(state.ui_language.is_none());
         assert!(state.active_account_id.is_none());
         assert!(state.selected_profile_id.is_none());
     }
 
     #[test]
-    fn room_notification_targets_are_bounded_and_evict_oldest() {
-        let mut targets = std::collections::HashMap::new();
-        for id in 1..=70_u64 {
-            register_room_notification_target(&mut targets, id, format!("room-{id}"));
-        }
-        assert_eq!(targets.len(), 64);
-        assert!(!targets.contains_key(&1), "oldest evicted");
-        assert_eq!(targets.get(&70).map(String::as_str), Some("room-70"));
-        // Re-registering the same id replaces, never grows.
-        register_room_notification_target(&mut targets, 70, "room-x".into());
-        assert_eq!(targets.len(), 64);
-        assert_eq!(targets.get(&70).map(String::as_str), Some("room-x"));
-    }
-
-    #[test]
     fn tray_text_follows_ui_language() {
         assert_eq!(
             tray_labels("en"),
-            ["Show Muse Deck", "Toggle VPN", "Lock now", "Quit"]
+            ["Show Muse-All-In-One", "Toggle VPN", "Lock now", "Quit"]
         );
         assert_eq!(
             tray_labels("id"),
             [
-                "Tampilkan Muse Deck",
+                "Tampilkan Muse-All-In-One",
                 "Nyalakan atau matikan VPN",
                 "Kunci sekarang",
                 "Keluar"
@@ -8365,23 +7640,23 @@ mod tests {
         assert_eq!(tray_labels("fr"), tray_labels("en"));
         assert_eq!(
             tray_tooltip("id", true, Phase::Connected, "vpn", Some("1.2.3.4")),
-            "Muse Deck — terkunci"
+            "Muse-All-In-One — terkunci"
         );
         assert_eq!(
-            tray_tooltip("id", false, Phase::Connected, "ssh", Some("1.2.3.4")),
-            "Muse Deck — tunnel SSH tersambung (1.2.3.4)"
+            tray_tooltip("id", false, Phase::Connected, "manual", Some("1.2.3.4")),
+            "Muse-All-In-One — proxy tersambung (1.2.3.4)"
         );
         assert_eq!(
             tray_tooltip("en", false, Phase::Connected, "vpn", None),
-            "Muse Deck — VPN connected"
+            "Muse-All-In-One — VPN connected"
         );
         assert_eq!(
             tray_tooltip("id", false, Phase::Off, "direct", None),
-            "Muse Deck — langsung tanpa VPN"
+            "Muse-All-In-One — langsung tanpa VPN"
         );
         assert_eq!(
             tray_tooltip("en", false, Phase::Failed, "vpn", None),
-            "Muse Deck — route blocked (fail-closed)"
+            "Muse-All-In-One — route blocked (fail-closed)"
         );
     }
 

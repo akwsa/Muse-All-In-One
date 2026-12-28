@@ -7,10 +7,11 @@
 //!
 //! Honest limits (also in the README): this is an initialization
 //! script, so it covers the JS-visible signals (Intl, Date,
-//! navigator.language, geolocation, RTCPeerConnection). It cannot
-//! change the timezone stored server-side on the Muse account itself,
-//! the Accept-Language header on macOS/Linux (Windows gets
-//! --accept-lang at startup), or hardware/screen fingerprint signals,
+//! navigator.language, geolocation, RTCPeerConnection). The
+//! Accept-Language header is set in the engine (page_privacy.rs on
+//! Linux, --accept-lang on Windows). It cannot change the timezone
+//! stored server-side on the Muse account itself, or hardware/screen
+//! fingerprint signals,
 //! which we deliberately do not spoof: inconsistent values are easier
 //! to detect than honest ones and can break sign-in.
 
@@ -466,7 +467,10 @@ pub struct EffectiveIsolation {
     /// to "prompt" because it does not know the account.
     pub microphone: String,
     pub camera: String,
-    /// Human-readable source, e.g. "Auto · SG - Laksa".
+    /// Where timezone and language come from, for the UI:
+    /// "noProfile" | "profile" | "unknownPlace" | "custom" | "system"
+    pub source_kind: String,
+    /// The same in words, e.g. "Mengikuti SG - Laksa".
     pub source: String,
 }
 
@@ -480,30 +484,26 @@ pub fn effective(
 ) -> EffectiveIsolation {
     let settings = settings.clone().sanitized();
     // Auto follows the *selected* VPN profile's country at all times,
-    // including while the VPN is off / route is Direct. Presenting the
-    // system timezone on Direct while the language (and the profile the
-    // user is about to connect) says Singapore is exactly the
-    // inconsistent fingerprint the owner caught in the leak test
-    // (Asia/Jakarta + en-SG): timezone and language must always come
-    // as a pair from the same profile. Auto NEVER presents the real
-    // system timezone/language (owner's hard rule: no leak before
-    // connecting, even with no profile at all) — with no profile, or
-    // a profile/route whose country is unknown, Auto presents the
-    // neutral built-in pair UTC + en-US until the user picks a
-    // profile. System values appear only when the user explicitly
-    // chooses System mode.
-    let (auto_place, auto_source): (Option<&Place>, String) = match selected_profile {
+    // also while the VPN is off: timezone and language always come as
+    // a pair from the same profile, never one of them from the system.
+    // Without a profile there is no other place to pretend, so pages
+    // see the computer's own values. A profile whose country is
+    // unknown gets the neutral pair UTC + en-US instead of leaking the
+    // real one; the UI then asks the user to choose by hand.
+    let (auto_place, auto_kind, auto_source) = match selected_profile {
         Some(profile) => match detect_place(profile) {
-            Some(place) => (Some(place), format!("Auto · {}", profile.name)),
+            Some(place) => (
+                Some(place),
+                "profile",
+                format!("Mengikuti {}", profile.name),
+            ),
             None => (
                 timezone_info("UTC"),
-                "Auto · profile location unknown, neutral UTC".to_string(),
+                "unknownPlace",
+                "Lokasi profil tidak dikenali".to_string(),
             ),
         },
-        None => (
-            timezone_info("UTC"),
-            "Auto · no VPN profile yet, neutral UTC".to_string(),
-        ),
+        None => (None, "noProfile", "Nilai asli komputer".to_string()),
     };
 
     let timezone = match settings.timezone_mode.as_str() {
@@ -516,13 +516,14 @@ pub fn effective(
         "custom" => Some(settings.custom_language.clone()),
         _ => auto_place.map(|p| p.language.to_string()),
     };
-    let source = if settings.timezone_mode == "custom" || settings.language_mode == "custom" {
-        "Custom".to_string()
-    } else if settings.timezone_mode == "system" && settings.language_mode == "system" {
-        "System values".to_string()
-    } else {
-        auto_source
-    };
+    let (source_kind, source) =
+        if settings.timezone_mode == "custom" || settings.language_mode == "custom" {
+            ("custom", "Diatur sendiri".to_string())
+        } else if settings.timezone_mode == "system" && settings.language_mode == "system" {
+            ("system", "Nilai asli komputer".to_string())
+        } else {
+            (auto_kind, auto_source)
+        };
 
     // Fake coordinates follow the effective timezone's known city; if
     // we do not know coordinates for it, block instead of guessing.
@@ -548,6 +549,7 @@ pub fn effective(
         block_webrtc: settings.block_webrtc,
         microphone: "prompt".to_string(),
         camera: "prompt".to_string(),
+        source_kind: source_kind.to_string(),
         source,
     }
 }
@@ -616,10 +618,19 @@ pub fn update_script(eff: &EffectiveIsolation) -> String {
 /// reload) races: the reload can win, the page re-reads the previous
 /// profile's stored config, and the old timezone sticks — the other
 /// half of the v0.3.6 field bug. Session cookies are untouched.
-pub fn update_and_reload_script(eff: &EffectiveIsolation) -> String {
+pub fn update_and_reload_script(eff: &EffectiveIsolation, start_url: &url::Url) -> String {
+    format!("{}{}", update_script(eff), reload_script(start_url))
+}
+
+/// Reload an account page, also when it never loaded. At startup the
+/// pages are created while the route is still blocked, so with a VPN
+/// their first load fails and leaves an empty about:blank document.
+/// Reloading that only reloads the empty page: the account stayed a
+/// white screen after the VPN connected. Open the address instead.
+pub fn reload_script(start_url: &url::Url) -> String {
     format!(
-        "{}try{{location.reload();}}catch(e){{}}",
-        update_script(eff)
+        "try{{if(location.protocol==='about:'){{location.replace({});}}else{{location.reload();}}}}catch(e){{}}",
+        serde_json::Value::from(start_url.as_str())
     )
 }
 
@@ -840,6 +851,7 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
   // --- Language.
   try {{
     var origLanguage = Object.getOwnPropertyDescriptor(Navigator.prototype, 'language');
+    var origLanguages = Object.getOwnPropertyDescriptor(Navigator.prototype, 'languages');
     Object.defineProperty(Navigator.prototype, 'language', {{
       configurable: true,
       get: function () {{
@@ -851,7 +863,7 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
       configurable: true,
       get: function () {{
         var c = conf();
-        if (!c.language) return [navigator.language];
+        if (!c.language) return origLanguages && origLanguages.get ? origLanguages.get.call(this) : [navigator.language];
         var base = c.language.split('-')[0];
         return base === c.language ? [c.language] : [c.language, base];
       }}
@@ -958,7 +970,7 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
     var OrigRTC = window.RTCPeerConnection;
     function BlockedRTC() {{
       if (conf().blockWebrtc) {{
-        throw new DOMException('WebRTC is blocked by Muse Deck privacy isolation', 'NotAllowedError');
+        throw new DOMException('WebRTC is blocked by Muse-All-In-One privacy isolation', 'NotAllowedError');
       }}
       return new (Function.prototype.bind.apply(OrigRTC, [null].concat([].slice.call(arguments))))();
     }}
@@ -981,7 +993,7 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
   // it connects through the proxy like any other request).
   try {{
     function BlockedWebTransport() {{
-      throw new DOMException('WebTransport is blocked by Muse Deck privacy isolation', 'NotAllowedError');
+      throw new DOMException('WebTransport is blocked by Muse-All-In-One privacy isolation', 'NotAllowedError');
     }}
     if (window.WebTransport) window.WebTransport = BlockedWebTransport;
   }} catch (e) {{}}
@@ -1110,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_follows_vpn_profile_and_falls_back_to_utc() {
+    fn auto_follows_vpn_profile_or_stays_on_system_values() {
         let settings = IsolationSettings::default();
         let sg = profile("SG - Laksa", "sin-17.example.invalid");
         let eff = effective(&settings, &RoutePref::Vpn, Some(&sg));
@@ -1136,12 +1148,11 @@ mod tests {
         assert_eq!(eff.timezone.as_deref(), Some("Asia/Tokyo"));
         assert_eq!(eff.language.as_deref(), Some("ja-JP"));
 
-        // No profile at all: Auto still never presents the real
-        // system pair — neutral UTC + en-US until a profile is picked.
+        // No profile at all: the computer's own values, as a pair.
         let eff = effective(&settings, &RoutePref::Direct, None);
-        assert_eq!(eff.timezone.as_deref(), Some("UTC"));
-        assert_eq!(eff.language.as_deref(), Some("en-US"));
-        assert!(eff.source.contains("no VPN profile"));
+        assert_eq!(eff.timezone, None);
+        assert_eq!(eff.language, None);
+        assert_eq!(eff.source_kind, "noProfile");
         assert_eq!(eff.geolocation, "block");
         assert!(eff.block_webrtc);
 
@@ -1150,6 +1161,21 @@ mod tests {
         let eff = effective(&settings, &RoutePref::Direct, Some(&unknown));
         assert_eq!(eff.timezone.as_deref(), Some("UTC"));
         assert_eq!(eff.language.as_deref(), Some("en-US"));
+    }
+
+    #[test]
+    fn ui_offers_exactly_the_known_places() {
+        let ui = include_str!("../../src/api/tempat.ts");
+        for place in PLACES {
+            assert!(ui.contains(&format!("\"{}\"", place.timezone)));
+            assert!(ui.contains(&format!("\"{}\"", place.language)));
+        }
+        for zone in ui
+            .split('"')
+            .filter(|t| t.contains('/') && !t.contains(' '))
+        {
+            assert!(timezone_info(zone).is_some(), "{zone}");
+        }
     }
 
     #[test]
@@ -1245,8 +1271,13 @@ mod tests {
         // An update pushed after creation wins over the embedded one.
         assert!(gen_of(&update_script(&tokyo_eff)) > gen_of(&embedded_tokyo));
         // Reload rides in the same eval as the config write (no race).
-        let atomic = update_and_reload_script(&tokyo_eff);
+        let start = url::Url::parse("https://muse.ai/chat/1").unwrap();
+        let atomic = update_and_reload_script(&tokyo_eff, &start);
         assert!(atomic.find("Asia/Tokyo").unwrap() < atomic.find("location.reload()").unwrap());
+        // A page that never loaded is opened, not reloaded empty.
+        assert!(atomic.contains(
+            "if(location.protocol==='about:'){location.replace(\"https://muse.ai/chat/1\");}"
+        ));
         // Reassert reloads once when the booted config is stale.
         let reassert = reassert_script(&tokyo_eff);
         assert!(reassert.contains("have.timezone !== want.timezone"));
