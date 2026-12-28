@@ -1,12 +1,12 @@
 # Muse-All-In-One
 
-Aplikasi desktop Linux untuk membuka banyak akun muse.ai dalam satu jendela ringan, dengan login tiap akun terpisah. Nama ini masih sementara.
+Aplikasi desktop Linux untuk membuka banyak akun muse.ai dalam satu jendela ringan, dengan login tiap akun terpisah. 
 
 Proyek tidak resmi, tidak berafiliasi dengan Muse. Baca aturan layanan Muse sebelum memakai banyak akun, VPN, atau izin otomatis.
 
 ## Fitur
 
-- Akun tidak terbatas, masing-masing dengan data login sendiri. Bawaannya 5 akun berjalan bersamaan, sisanya ditidurkan.
+- Akun tidak terbatas, masing-masing dengan data login sendiri.
 - Cari, sematkan, folder, dan proyek.
 - Token mingguan, status agen, dan kotak keputusan.
 - Izin otomatis per akun. Mati secara bawaan, dan pembayaran selalu ditanyakan.
