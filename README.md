@@ -2,7 +2,7 @@
 
 # Muse-All-In-One
 
-Aplikasi Linux dan Android untuk membuka banyak akun muse.ai dalam satu jendela ringan, dengan login tiap akun terpisah.
+Aplikasi Windows, Linux, dan Android untuk membuka banyak akun muse.ai dalam satu jendela ringan, dengan login tiap akun terpisah.
 
 **[Unduh versi terbaru](https://github.com/comekon/Muse-All-In-One/releases/latest)**
 
@@ -61,6 +61,20 @@ Backup hanya menambah akun, tidak menimpa yang sudah ada. Muse tetap bisa memint
 
 ## Merakit dari kode
 
+### Windows x64
+
+Gunakan Node.js 22, Rust stable 1.94 atau lebih baru untuk target `x86_64-pc-windows-msvc`, Visual Studio Build Tools dengan **Desktop development with C++**, dan Microsoft Edge WebView2 Runtime. Dari folder repo, jalankan perintah berikut di terminal Developer PowerShell atau Developer Command Prompt:
+
+```powershell
+npm ci
+npm run fetch:wireproxy -- x86_64-pc-windows-msvc
+npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+```
+
+Installer `.exe` ada di `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. Di GitHub Actions, workflow **CI** yang dipicu manual juga menyediakan artefak `muse-deck-windows`.
+
+### Linux
+
 Dicoba di Ubuntu 24.04 (Wayland). Butuh Node.js 22, Rust stable, dan paket sistem berikut:
 
 ```bash
@@ -71,6 +85,8 @@ npx tauri build --bundles deb
 ```
 
 Hasilnya ada di `src-tauri/target/release/bundle/deb/`.
+
+### Android
 
 Android butuh Java 21, Android SDK 35, NDK 28.2.13676358, dan target Rust `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`:
 

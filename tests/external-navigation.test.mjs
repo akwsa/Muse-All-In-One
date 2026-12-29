@@ -12,8 +12,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const lib = readFileSync(join(root, "src-tauri/src/lib.rs"), "utf8");
-const extlink = readFileSync(join(root, "src-tauri/core/src/extlink.rs"), "utf8");
+const lib = readFileSync(join(root, "src-tauri/src/lib.rs"), "utf8").replaceAll("\r\n", "\n");
+const extlink = readFileSync(join(root, "src-tauri/core/src/extlink.rs"), "utf8").replaceAll("\r\n", "\n");
 
 let passed = 0;
 const ok = (label) => console.log(`PASS ${++passed} ${label}`);

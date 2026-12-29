@@ -77,6 +77,9 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
+      - name: Node regression tests on Windows
+        if: runner.os == 'Windows'
+        run: node --test 'tests/*.test.mjs'
       - run: node scripts/fetch-wireproxy.mjs ${{ matrix.target }}
       - name: Build installers
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
