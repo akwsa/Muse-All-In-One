@@ -443,31 +443,7 @@ pub fn build_wireproxy_conf(parsed: &WgConf, socks_port: u16) -> Result<String, 
     Ok(lines.join("\n"))
 }
 
-/// Safe account/profile name: no path traversal, control chars, or excess length.
-pub fn sanitize_name(name: &str, fallback: &str) -> String {
-    let mut s: String = name
-        .chars()
-        .map(|c| {
-            if c.is_control() || "/\\:*?\"<>|".contains(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    while s.contains("..") {
-        s = s.replace("..", " ");
-    }
-    let mut s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.chars().count() > 40 {
-        s = s.chars().take(40).collect::<String>().trim().to_string();
-    }
-    if s.is_empty() {
-        fallback.to_string()
-    } else {
-        s
-    }
-}
+pub use muse_core::names::sanitize_name;
 
 #[cfg(test)]
 mod tests {

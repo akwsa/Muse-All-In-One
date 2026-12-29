@@ -288,6 +288,28 @@ export interface BackupSummary {
   removedAccounts: string[];
 }
 
+export interface AccountsExport {
+  path: string;
+  /** Jumlah akun di berkas. */
+  accounts: number;
+  /** Nama akun yang ikut tetapi sedang tidak login Muse. */
+  withoutLogin: string[];
+}
+
+export interface AccountsFile {
+  /** Waktu disimpan, detik. */
+  savedAt: number;
+  accounts: {
+    index: number;
+    name: string;
+    email: string | null;
+    /** ok = login masih berlaku menurut tanggalnya. */
+    login: "ok" | "expired" | "none";
+    /** Nama atau email yang sama sudah ada di aplikasi ini. */
+    exists: boolean;
+  }[];
+}
+
 export type NavAction = "back" | "forward" | "reload" | "home";
 
 /** Kejadian dari kode inti dan isinya. */

@@ -193,7 +193,7 @@ export function backupSection(): HTMLElement {
     "article",
     { className: "project" },
     el("h3", { textContent: "Cadangan" }),
-    el("p", { className: "hint", textContent: "Disimpan ke satu berkas yang dikunci password pilihanmu. Login Muse tidak ikut." }),
+    el("p", { className: "hint", textContent: "Seluruh isi aplikasi, tanpa login Muse. Memulihkan mengganti isi aplikasi. Untuk memindah akun beserta login, pakai Backup profil." }),
     el(
       "div",
       { className: "project-actions" },

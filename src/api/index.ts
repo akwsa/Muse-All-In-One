@@ -7,6 +7,8 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AutoLockMinutes,
+  AccountsExport,
+  AccountsFile,
   BackupSummary,
   ChatStatus,
   CleanUpReport,
@@ -258,3 +260,15 @@ export const readBackup = (path: string, password: string) =>
 /** Mengganti semua isi aplikasi dengan isi cadangan. */
 export const importBackup = (path: string, password: string) =>
   call<Snapshot>("import_backup", { path, password });
+
+// Backup profil: akun pilihan beserta login Muse. Hanya menambah akun saat dibuka.
+/** Membuka jendela simpan. null kalau dibatalkan. Password paling sedikit 10 huruf atau angka. */
+export const exportAccounts = (accountIds: string[], password: string) =>
+  call<AccountsExport | null>("export_accounts", { accountIds, password });
+export const pickAccountsFile = () => call<string | null>("pick_accounts_file");
+/** Memeriksa berkas tanpa mengubah apa pun. */
+export const readAccountsFile = (path: string, password: string) =>
+  call<AccountsFile>("read_accounts_file", { path, password });
+/** Menambah akun yang dipilih (indexes dari readAccountsFile). Akun lama tidak berubah. */
+export const importAccounts = (path: string, password: string, indexes: number[]) =>
+  call<Snapshot>("import_accounts", { path, password, indexes });

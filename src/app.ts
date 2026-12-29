@@ -12,6 +12,7 @@ import { showLock } from "./lock";
 import { closeMenu, menuInPanel } from "./menu";
 import { askPermission } from "./permissions";
 import { dropDraft } from "./privacy";
+import { dropProfileReport, profileKey, profilePage } from "./profile";
 import { dropBackupReport } from "./security";
 import { noteNewSideChat, onProjectsChanged, projectsKey, projectsPage, trackingRibbon } from "./projects";
 import { screenFor, SLOW_AFTER_MS, type ScreenActions } from "./screens";
@@ -42,6 +43,7 @@ function paint(): void {
     // Tidak ada yang digambar di belakang layar kunci.
     dropDraft();
     dropBackupReport();
+    dropProfileReport();
     viewKey = "";
     return;
   }
@@ -79,7 +81,8 @@ function renderLayout(): void {
 
 function renderRail(): void {
   for (const button of byId("rail").querySelectorAll<HTMLButtonElement>("button")) {
-    if (button.dataset.view === ui.view) button.setAttribute("aria-current", "page");
+    // Backup profil bagian dari Pengaturan.
+    if (button.dataset.view === (ui.view === "profile" ? "settings" : ui.view)) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
   renderVpnMark();
@@ -208,6 +211,7 @@ const PAGES = {
   projects: { label: "Proyek", key: projectsKey, build: projectsPage },
   vpn: { label: "VPN", key: vpnKey, build: vpnPage },
   settings: { label: "Pengaturan", key: settingsKey, build: settingsPage },
+  profile: { label: "Backup profil", key: profileKey, build: profilePage },
 };
 
 /** Halaman Keputusan, Proyek, VPN, dan Pengaturan menutupi area kanan. Area halaman tetap ada, supaya ukurannya tidak berubah. */
@@ -219,6 +223,7 @@ function renderView(): void {
     dropDraft();
     dropBackupReport();
   }
+  if (ui.view !== "profile") dropProfileReport();
   if (ui.view === "accounts") {
     viewKey = "";
     return;

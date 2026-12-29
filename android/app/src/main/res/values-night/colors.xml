@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="panel">#121416</color>
+    <color name="main">#181B1E</color>
+    <color name="selected">#272C31</color>
+    <color name="line">#2A2F34</color>
+    <color name="text">#E8EAEC</color>
+    <color name="text2">#A0A7AE</color>
+    <color name="warn">#E0A84B</color>
+    <color name="danger">#EC827D</color>
+    <bool name="light_bars">false</bool>
+</resources>

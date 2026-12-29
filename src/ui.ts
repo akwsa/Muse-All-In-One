@@ -5,7 +5,7 @@ import { forgetConfirmation } from "./confirm";
 import { errorText, closeStaleDialog, setPageCovered } from "./dialogs";
 import { byId, el } from "./dom";
 
-export type View = "accounts" | "decisions" | "projects" | "vpn" | "settings";
+export type View = "accounts" | "decisions" | "projects" | "vpn" | "settings" | "profile";
 
 export const ui = {
   /** Diisi sebelum gambar pertama. */

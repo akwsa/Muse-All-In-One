@@ -259,6 +259,12 @@ pub fn decrypt_backup(text: &str, password: &str) -> Result<BackupPayload, Strin
     use aes_gcm::aead::{Aead, KeyInit};
     let file: BackupFile = serde_json::from_str(text)
         .map_err(|_| "Berkas itu bukan cadangan Muse-All-In-One.".to_string())?;
+    if file.magic == muse_core::accounts_file::MAGIC {
+        return Err(
+            "Ini berkas Backup profil, bukan Cadangan. Buka lewat Pengaturan, Backup profil."
+                .to_string(),
+        );
+    }
     if file.magic != BACKUP_MAGIC || file.version != 1 || file.kdf != "argon2id" {
         return Err(
             "Berkas itu bukan cadangan Muse-All-In-One, atau dibuat versi yang lebih baru."

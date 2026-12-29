@@ -7,6 +7,7 @@ import { avatar, creature } from "./creature";
 import { showAccount } from "./decisions";
 import { byId, el, icon } from "./dom";
 import { closeMenu, openMenu, type MenuItem } from "./menu";
+import { openProfilePage, saveProfileDialog } from "./profile";
 import { MOOD_OF, statusOf, waitingForVpn } from "./status";
 import { attempt, hooks, render, ui } from "./ui";
 import { USAGE_HINT, usageOf } from "./usage";
@@ -55,6 +56,13 @@ function accountMenu(account: Account): MenuItem[] {
     },
     { label: "Pindah ke folder", sub: folders },
     { label: "Token dan izin otomatis", run: () => showAccount(account.id) },
+    {
+      label: "Simpan ke backup profil…",
+      run: () => {
+        openProfilePage();
+        saveProfileDialog(account.id);
+      },
+    },
     { label: "Ganti nama", run: () => act.renameDialog(account) },
     { label: "Muat ulang", disabled: account.sleeping, run: () => void act.reload(account.id) },
     { label: "Hapus", danger: true, run: () => act.deleteDialog(account) },

@@ -1,10 +1,7 @@
-mod autoapprove;
-mod autofill;
 mod awake;
 mod backup;
 mod diag;
 mod download;
-mod extlink;
 mod extras;
 mod forwarder;
 mod ip;
@@ -14,11 +11,10 @@ mod lock;
 mod media;
 mod memory;
 mod organize;
-mod outbox;
 #[cfg(target_os = "linux")]
 mod page_privacy;
 mod pages;
-mod radar;
+mod profile_file;
 mod route;
 mod store;
 mod tunnel;
@@ -26,6 +22,7 @@ mod update;
 mod wgconf;
 
 use forwarder::{Forwarder, Upstream};
+use muse_core::{autoapprove, autofill, extlink, outbox, radar};
 use route::{
     Event, HealthAction, HealthTracker, Phase, ProbeOutcome, ReverifyTracker, RouteMachine,
     RoutePref,
@@ -7492,6 +7489,10 @@ pub fn run() {
             pick_backup_file,
             read_backup,
             import_backup,
+            profile_file::export_accounts,
+            profile_file::pick_accounts_file,
+            profile_file::read_accounts_file,
+            profile_file::import_accounts,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Muse-All-In-One")

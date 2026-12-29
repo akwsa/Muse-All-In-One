@@ -1,11 +1,13 @@
-# Muse-All-In-One (nama sementara)
+# Muse-All-In-One
 
 Aplikasi desktop Linux untuk membuka banyak akun muse.ai dalam satu jendela ringan. Login tiap akun terpisah.
 Fork dari [Muse Deck](https://github.com/moccalatte/muse-deck) v0.5.0 (Tauri 2, lisensi MIT), commit acuan `443e983`.
 
-**Status:** rencana disetujui. Tahap 1 dan tahap 2 (versi 0.1.1, tampilan playful) diterima subri 26 Des 2026. Tahap 3 (versi 0.1.2, perbaikan 0.1.3) diterima subri 26 Des 2026. Tahap 4 (versi 0.2.0) diterima subri 26 Des 2026. Tahap 5 (versi 0.3.0, perbaikan 0.3.1, 0.3.2, dan 0.3.3) diterima subri 28 Des 2026. Tahap 6 (versi 0.4.0) diterima subri 28 Des 2026. Semua tahap di rencana selesai.
+**Status:** rencana disetujui. Tahap 1 dan tahap 2 (versi 0.1.1, tampilan playful) diterima subri 26 Des 2026. Tahap 3 (versi 0.1.2, perbaikan 0.1.3) diterima subri 26 Des 2026. Tahap 4 (versi 0.2.0) diterima subri 26 Des 2026. Tahap 5 (versi 0.3.0, perbaikan 0.3.1, 0.3.2, dan 0.3.3) diterima subri 28 Des 2026. Tahap 6 (versi 0.4.0) diterima subri 28 Des 2026. Tahap 7 (versi 0.5.0: backup profil dan Android) diterima subri 29 Des 2026.
 
 ## Baca dulu
+
+Folder `Docs/` hanya ada di komputer subri dan tidak ikut ke GitHub (diminta subri 29 Des 2026). Jangan di-`git add -f`.
 
 1. `Docs/PRD.md`: kebutuhan produk. Bagian "(tebakan)" belum final. Keputusan di bawah lebih baru daripada PRD.
 2. `Docs/RENCANA.md`: tahap, pembagian tugas, urutan.
@@ -22,6 +24,7 @@ Fork dari [Muse Deck](https://github.com/moccalatte/muse-deck) v0.5.0 (Tauri 2, 
 - Akun terdaftar tidak dibatasi. Akun berjalan bersamaan: 5 secara bawaan, bisa ditambah.
 - Tampilan mengikuti `Docs/ui/OPENBOT.png`: rel ikon + daftar akun.
 - Linux dulu. Komputer uji: Ubuntu 24.04, Wayland.
+- **Android dan backup profil (29 Des 2026, versi 0.5.0):** aplikasi Android baru yang ringan, bukan milik Muse Deck. Isinya: kelola dan pindah akun, unduhan, izin otomatis, token dan status, buka backup dari laptop. Hanya akun yang dibuka yang berjalan. Tanpa VPN dan kunci aplikasi. Backup profil menyertakan login Muse, dikunci password, dan hanya menambah akun.
 
 Fitur di luar daftar ini harus ditanyakan ke subri dulu.
 
@@ -33,14 +36,14 @@ Naikkan sendiri pada setiap paket yang dikirim ke subri, tanpa bertanya:
 - **PATCH** naik untuk perbaikan bug di atas rilis itu.
 - **MAJOR** tetap 0 sampai subri memutuskan.
 - Tahap 2 = 0.1.1 dan tahap 3 = 0.1.2, perbaikannya 0.1.3 (ditetapkan subri). Berikutnya: tahap 4 = 0.2.0, tahap 5 = 0.3.0, tahap 6 = 0.4.0.
-- Ubah di `package.json`, `package-lock.json` (dua tempat), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, dan `src-tauri/tauri.conf.json`.
+- Ubah di `package.json`, `package-lock.json` (dua tempat), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, dan `android/app/build.gradle.kts` (`versionName`, dan `versionCode` yang harus selalu naik: 0.5.0 = 500).
 
 ## Pembagian kerja
 
 | Pemilik | Folder dan berkas |
 | --- | --- |
-| KEPALA RUMAH (memimpin, kode inti) | `src-tauri/`, `src/api/`, `tests/`, `scripts/`, `.github/`, konfigurasi build, `LICENSE`, `CLAUDE.md`, `Docs/KONTRAK.md`, `Docs/RENCANA.md` |
-| TERWOK (seluruh UI) | `index.html`, `src/` selain `src/api/`, `Docs/ui/` |
+| KEPALA RUMAH (memimpin, kode inti) | `src-tauri/`, `android/` selain bagian TERWOK, `src/api/`, `tests/`, `scripts/`, `.github/`, konfigurasi build, `LICENSE`, `CLAUDE.md`, `Docs/KONTRAK.md`, `Docs/RENCANA.md` |
+| TERWOK (seluruh UI) | `index.html`, `src/` selain `src/api/`, `Docs/ui/`, `ui/` dan `res/` di Android (rinciannya di `Docs/KONTRAK.md` bagian 8) |
 | subri | `Docs/PRD.md`, semua keputusan produk |
 
 - Jangan mengubah berkas milik pihak lain. Minta perubahan kepada pemiliknya.
@@ -80,10 +83,18 @@ Beberapa perubahan, satu kali pengecekan:
 
 ```bash
 npm run typecheck && npm run build
-cargo fmt --manifest-path src-tauri/Cargo.toml --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path src-tauri/Cargo.toml
+for f in tests/*.test.mjs; do node "$f"; done
+cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --workspace
+# Android
+cargo fmt --manifest-path android/native/Cargo.toml --check
+cargo clippy --manifest-path android/native/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path android/native/Cargo.toml
+bash scripts/android-release.sh
 ```
+
+- APK rilis butuh kunci di `~/.config/muse-all-in-one-keys` (di luar repo). Jangan membuat kunci baru kalau yang lama ada: HP menolak pembaruan dengan kunci lain.
 
 - Uji juga tutup lalu buka ulang aplikasi untuk semua hal yang disimpan.
 - Login asli hanya bisa dibuktikan oleh subri. Laporkan apa yang terbukti dan apa yang belum.

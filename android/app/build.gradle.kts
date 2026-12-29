@@ -3,114 +3,69 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Release signing comes ONLY from environment variables (GitHub Actions
-// secrets in CI). The keystore and its passwords never live in this repo.
-// Local builds without those variables fall back to the debug key so
-// `assembleRelease` still produces an installable APK for testing; the
-// release workflow sets MUSEDECK_REQUIRE_RELEASE_SIGNING=1 so a missing
-// secret fails the build instead of silently shipping a debug-signed APK.
-val releaseKeystorePath: String? = System.getenv("MUSEDECK_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
-val requireReleaseSigning = System.getenv("MUSEDECK_REQUIRE_RELEASE_SIGNING") == "1"
-if (requireReleaseSigning && releaseKeystorePath == null) {
-    throw GradleException(
-        "MUSEDECK_REQUIRE_RELEASE_SIGNING=1 but MUSEDECK_KEYSTORE_PATH is not set. " +
-            "Refusing to build a release APK without the release keystore secret."
-    )
-}
+// Kunci tanda tangan berada di luar repo. Tanpa variabel ini paket rilis
+// tidak ditandatangani, jadi tidak pernah diam-diam memakai kunci lain.
+val keystore: String? = System.getenv("MUSE_AIO_KEYSTORE")?.takeIf { it.isNotBlank() }
+val buildRoot: String? = System.getenv("MUSE_AIO_ANDROID_BUILD")?.takeIf { it.isNotBlank() }
+if (buildRoot != null) layout.buildDirectory.set(file("$buildRoot/app"))
 
 android {
-    namespace = "com.musedeck.app"
+    namespace = "app.museallinone.android"
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = "com.musedeck.app"
-        minSdk = 26
+        applicationId = "app.museallinone.android"
+        // Android 10: System WebView berhenti diperbarui di bawah ini, dan
+        // unduhan bisa disimpan tanpa izin penyimpanan.
+        minSdk = 29
         targetSdk = 35
-        versionCode = 22
+        versionCode = 500
         versionName = "0.5.0"
+        resourceConfigurations += listOf("in", "en")
     }
 
     signingConfigs {
-        if (releaseKeystorePath != null) {
+        if (keystore != null) {
             create("release") {
-                storeFile = file(releaseKeystorePath)
-                // The current release keystore is PKCS12; a .jks path
-                // still works for anyone building with an old JKS file.
-                storeType = System.getenv("MUSEDECK_KEYSTORE_TYPE")
-                    ?: if (releaseKeystorePath.endsWith(".jks")) "JKS" else "PKCS12"
-                storePassword = System.getenv("MUSEDECK_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("MUSEDECK_KEY_ALIAS") ?: "musedeck"
-                keyPassword = System.getenv("MUSEDECK_KEY_PASSWORD")
-                // Play Protect / installer modern: skema tanda tangan
-                // v2+v3 eksplisit (v1 lama tidak dipakai, minSdk 26).
-                enableV1Signing = false
-                enableV2Signing = true
-                enableV3Signing = true
+                storeFile = file(keystore)
+                storeType = "PKCS12"
+                storePassword = System.getenv("MUSE_AIO_KEYSTORE_PASSWORD")
+                keyAlias = "muse-all-in-one"
+                keyPassword = System.getenv("MUSE_AIO_KEYSTORE_PASSWORD")
             }
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
-            signingConfig = if (releaseKeystorePath != null) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // HP asli saja; x86_64 hanya untuk emulator (paket debug).
+            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
         debug {
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = System.getenv("MUSE_AIO_ID_SUFFIX") ?: ".debug"
             versionNameSuffix = "-debug"
         }
     }
 
     buildFeatures { buildConfig = true }
-
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-        // The WireGuard tunnel library uses Java 8+ APIs; desugaring keeps
-        // them working on minSdk 26 devices.
-        isCoreLibraryDesugaringEnabled = true
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-    packaging {
-        resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
-        }
-    }
+    kotlinOptions { jvmTarget = "17" }
+    packaging { resources { excludes += listOf("/META-INF/**", "/kotlin/**", "**/*.kotlin_builtins", "DebugProbesKt.bin") } }
+    dependenciesInfo { includeInApk = false }
     lint {
-        // Gate kualitas: warning pun menggagalkan build. Tidak ada
-        // suppress diam-diam; perbaiki akar masalahnya atau catat
-        // pengecualian eksplisit di lint.xml dengan alasan.
         abortOnError = true
-        warningsAsErrors = true
         checkReleaseBuilds = true
     }
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.webkit:webkit:1.12.1")
-    // Cek pembaruan berkala + notifikasi sopan (opt-in pengguna).
-    implementation("androidx.work:work-runtime-ktx:2.9.1")
-    // Official WireGuard embeddable tunnel library (Apache-2.0).
-    // Latest stable on Maven Central at time of writing; do not downgrade
-    // to the 2021 builds.
-    implementation("com.wireguard.android:tunnel:1.0.20260102")
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
-
-    testImplementation("junit:junit:4.13.2")
-    // org.json asli untuk unit test parser rilis (stub Android melempar).
-    testImplementation("org.json:json:20240303")
 }

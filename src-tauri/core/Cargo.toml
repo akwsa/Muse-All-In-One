@@ -1,0 +1,17 @@
+[package]
+name = "muse-core"
+version = "0.5.0"
+description = "Rules shared by the desktop and Android apps. Parts come from Muse Deck."
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+aes-gcm = "0.10"
+argon2 = "0.5"
+base64 = "0.22"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+url = "2"

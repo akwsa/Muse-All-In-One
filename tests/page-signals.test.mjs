@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const script = read("src-tauri/src/outbox.rs").split('r#"')[1].split('"#')[0];
+const script = read("src-tauri/core/src/outbox.rs").split('r#"')[1].split('"#')[0];
 
 let now = 1000;
 let tick;
@@ -46,9 +46,9 @@ tick();
 assert.equal(sent.length, 3);
 
 // Semua skrip pengirim memakai antrean ini, dan antreannya dipasang lebih dulu.
-const approve = read("src-tauri/src/autoapprove.rs").split("mod tests")[0];
+const approve = read("src-tauri/core/src/autoapprove.rs").split("mod tests")[0];
 assert.doesNotMatch(approve, /location\.assign/);
-assert.equal(read("src-tauri/src/radar.rs").match(/location\.assign\(/g).length, 1);
+assert.equal(read("src-tauri/core/src/radar.rs").match(/location\.assign\(/g).length, 1);
 assert.match(read("src-tauri/src/lib.rs"), /outbox::init_script\(\),\s*isolation::init_script/);
 
 console.log("ok");

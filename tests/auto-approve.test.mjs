@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => readFileSync(join(root, rel), "utf8");
-const rust = read("src-tauri/src/autoapprove.rs");
+const rust = read("src-tauri/core/src/autoapprove.rs");
 const lib = read("src-tauri/src/lib.rs");
 const types = read("src/api/types.ts");
 const quoted = (text) => [...text.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();

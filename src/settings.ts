@@ -5,6 +5,7 @@ import type { AutoLockMinutes, Snapshot } from "./api";
 import { confirmAt, confirmKey, confirmation, forgetConfirmation } from "./confirm";
 import { el } from "./dom";
 import { privacyKey, privacySections } from "./privacy";
+import { profileSection } from "./profile";
 import { backupSection, lockSection, resetSection, securityKey } from "./security";
 import { toggle } from "./toggle";
 import { attempt, focusOn, render, ui } from "./ui";
@@ -167,6 +168,7 @@ export function settingsPage(): Node[] {
     windowSection(),
     downloadSection(),
     lockSection(),
+    profileSection(),
     backupSection(),
     ...privacySections(),
     resetSection(),

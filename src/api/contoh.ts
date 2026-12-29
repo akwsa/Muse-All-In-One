@@ -894,6 +894,37 @@ export function sampleInvoke(command: string, args: Record<string, unknown>): un
         projects: state.projects.length,
         removedAccounts: state.accounts.slice(1).slice(-1).map((a) => a.name),
       };
+    case "export_accounts": {
+      const ids = args.accountIds as string[];
+      if (!ids.length) throw "Pilih paling sedikit satu akun.";
+      if (String(args.password).length < 10)
+        throw "Password berkas paling sedikit 10 huruf atau angka.";
+      return {
+        path: "/home/contoh/akun-muse-all-in-one.json",
+        accounts: ids.length,
+        withoutLogin: ids.length > 1 ? [find(ids[ids.length - 1]).name] : [],
+      };
+    }
+    case "pick_accounts_file":
+      return "/home/contoh/akun-muse-all-in-one.json";
+    // Contoh: password "salah" gagal, yang lain membuka berkas berisi tiga akun.
+    case "read_accounts_file":
+      if (args.password === "salah")
+        throw "Berkas tidak bisa dibuka. Password salah atau berkasnya rusak.";
+      return {
+        savedAt: Math.floor(Date.now() / 1000) - 3 * 86400,
+        accounts: [
+          { index: 0, name: state.accounts[0].name, email: state.accounts[0].email, login: "ok", exists: true },
+          { index: 1, name: "Riset laptop", email: "riset@contoh.id", login: "ok", exists: false },
+          { index: 2, name: "Akun lama", email: null, login: "expired", exists: false },
+        ],
+      };
+    case "import_accounts":
+      for (const index of args.indexes as number[]) {
+        const name = [`${state.accounts[0].name} (cadangan)`, "Riset laptop", "Akun lama"][index];
+        state.accounts.push(account(name, { sleeping: true, lastUrl: null }));
+      }
+      return changed();
     case "import_backup":
       if (state.accounts.length > 1) state.accounts = state.accounts.slice(0, -1);
       if (!state.accounts.some((a) => a.id === state.activeAccountId))

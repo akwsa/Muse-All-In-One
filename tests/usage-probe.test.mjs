@@ -13,7 +13,7 @@ import vm from "node:vm";
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 
 // ---- Radar probe script, executed as the page runs it --------
-const radar = read("src-tauri/src/radar.rs");
+const radar = read("src-tauri/core/src/radar.rs");
 const scriptMatch = radar.match(
   /pub fn init_script\(\)[^{]*\{\s*r#"([\s\S]*?)"#\s*\}/,
 );

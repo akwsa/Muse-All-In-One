@@ -31,9 +31,9 @@ jobs:
       - name: Node regression tests
         run: for f in tests/*.test.mjs; do echo "== $f"; node "$f"; done
       - run: node scripts/fetch-wireproxy.mjs
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --workspace
 
   # Installer semua platform makan banyak menit, jadi hanya dirakit lewat tombol manual.
   build:

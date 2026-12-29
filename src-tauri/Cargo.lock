@@ -2135,13 +2135,14 @@ dependencies = [
 
 [[package]]
 name = "muse-all-in-one"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "argon2",
  "base64 0.22.1",
  "gtk",
  "keyring",
+ "muse-core",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -2159,6 +2160,20 @@ dependencies = [
  "webkit2gtk",
  "webkit2gtk-sys",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "muse-core"
+version = "0.5.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "base64 0.22.1",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]

@@ -143,7 +143,7 @@ code { display: block; margin-top: 4px; white-space: pre-wrap; overflow-wrap: an
 .danger-text { color: var(--danger); }
 
 /* Dialog diletakkan di tengah area kanan. */
-dialog { width: min(400px, 100% - 32px); margin: auto; margin-left: max(16px, calc(50% - 42px)); padding: 24px; background: var(--main); color: var(--text); border: 1px solid var(--line); border-radius: 24px; }
+dialog { width: min(400px, 100% - 32px); margin: auto; margin-left: clamp(16px, calc(50% - 42px), max(16px, calc(100% - 416px))); padding: 24px; background: var(--main); color: var(--text); border: 1px solid var(--line); border-radius: 24px; }
 dialog > form > .creature { align-self: center; }
 dialog::backdrop { background: rgb(0 0 0 / 0.45); }
 dialog form { display: flex; flex-direction: column; gap: 12px; }
@@ -339,3 +339,22 @@ body.locked dialog { margin-left: auto; }
 .settings-head { position: sticky; top: 0; z-index: 2; flex: none; height: 56px; gap: 12px; background: var(--main); }
 .settings-head .saved { align-self: center; min-width: 0; overflow-wrap: anywhere; line-height: 1.35; }
 #view:has(.settings-head) { scroll-padding-top: 56px; }
+
+/* Backup profil. */
+.actions.start, dialog .actions.start { justify-content: flex-start; margin: 0; }
+.choice small.quiet { color: var(--text-2); }
+dialog label.choice > input, dialog label.choice > .creature { flex: none; }
+.warn-box.stack { flex-direction: column; align-items: flex-start; gap: 4px; }
+dialog form > .choices, dialog form > .warn-box { flex: none; }
+.compare { border-collapse: collapse; font-size: 13px; table-layout: fixed; width: 100%; }
+.compare th, .compare td { text-align: left; vertical-align: top; padding: 6px 8px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.compare thead th, .compare thead td { border-top: 0; }
+.compare tbody th { font-weight: 400; color: var(--text-2); }
+@media (max-width: 420px) {
+  .compare, .compare tbody, .compare tr, .compare th, .compare td { display: block; }
+  .compare thead { display: none; }
+  .compare td { border-top: 0; padding-block: 2px; }
+  .compare td::before { content: attr(data-label) ": "; color: var(--text-2); }
+  .compare tbody th { color: var(--text); font-weight: 700; }
+}
+input[type=checkbox] { width: 18px; height: 18px; min-height: 0; padding: 0; flex: none; accent-color: var(--text); }

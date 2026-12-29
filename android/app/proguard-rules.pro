@@ -1,4 +1,2 @@
-# Muse Deck release builds currently ship without minification
-# (isMinifyEnabled = false) so the WireGuard GoBackend JNI surface and
-# WebView profile APIs stay untouched. This file exists so enabling
-# minification later is a deliberate, tested change.
+# Dipanggil dari kode Rust lewat nama.
+-keepclasseswithmembernames class app.museallinone.android.core.Native { native <methods>; }

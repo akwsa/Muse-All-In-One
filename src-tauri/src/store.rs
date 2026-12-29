@@ -254,21 +254,13 @@ pub const ACTIVITY_KINDS: &[&str] = &[
 ];
 
 /// How many account colours the UI has.
-const ACCOUNT_COLORS: u8 = 10;
+pub const ACCOUNT_COLORS: u8 = 10;
 
 impl State {
     /// The suggested name for a new account: "Account 4" when three
     /// exist, or the next number whose name is still free.
     pub fn next_account_name(&self) -> String {
-        (self.accounts.len() + 1..)
-            .map(|n| format!("Account {n}"))
-            .find(|name| {
-                !self
-                    .accounts
-                    .iter()
-                    .any(|a| a.name.eq_ignore_ascii_case(name))
-            })
-            .unwrap_or_default()
+        muse_core::names::next_account_name(self.accounts.iter().map(|a| a.name.as_str()))
     }
 
     /// Add an account with its own browser profile. The caller saves.
